@@ -50,7 +50,9 @@ describe("desktop-ssh-host", () => {
   let dirs: { config: string; data: string; cache: string };
 
   beforeEach(async () => {
-    tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-desktop-ssh-test-"));
+    tmpBase = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-desktop-ssh-test-")),
+    );
     dirs = {
       config: path.join(tmpBase, "xdg-config"),
       data: path.join(tmpBase, "xdg-data"),
@@ -483,7 +485,9 @@ Host prod-notes
   });
 
   it("omits encrypted fallback default key when password auth is provided", async () => {
-    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-ssh-enc-fallback-"));
+    const tmpBase = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-ssh-enc-fallback-")),
+    );
     const fakeHome = path.join(tmpBase, "home");
     const sshDir = path.join(fakeHome, ".ssh");
     const allowedDir = path.join(tmpBase, "workspace");

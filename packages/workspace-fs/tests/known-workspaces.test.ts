@@ -33,15 +33,17 @@ describe("known workspaces store", () => {
     await store.rememberWorkspace("/repo/x/../a/", 3);
     const res = await store.loadKnownWorkspaces();
     expect(res.ok && res.value).toEqual([
-      { path: "/repo/a", lastOpenedAt: 3 },
-      { path: "/repo/b", lastOpenedAt: 2 },
+      { path: path.resolve("/repo/a"), lastOpenedAt: 3 },
+      { path: path.resolve("/repo/b"), lastOpenedAt: 2 },
     ]);
   });
 
   it("keeps every entry when touched concurrently", async () => {
     await Promise.all(["/r/1", "/r/2", "/r/3"].map((p, i) => store.rememberWorkspace(p, i)));
     const res = await store.loadKnownWorkspaces();
-    expect(res.ok && res.value.map((w) => w.path).sort()).toEqual(["/r/1", "/r/2", "/r/3"]);
+    expect(res.ok && res.value.map((w) => w.path).sort()).toEqual(
+      ["/r/1", "/r/2", "/r/3"].map((p) => path.resolve(p)).sort(),
+    );
   });
 
   it("forget removes only that entry and leaves hot-exit buffers alone", async () => {
@@ -63,7 +65,7 @@ describe("known workspaces store", () => {
     });
     await store.forgetWorkspace("/repo/a");
     const res = await store.loadKnownWorkspaces();
-    expect(res.ok && res.value).toEqual([{ path: "/repo/b", lastOpenedAt: 2 }]);
+    expect(res.ok && res.value).toEqual([{ path: path.resolve("/repo/b"), lastOpenedAt: 2 }]);
     const session = await store.loadWindowSession("ws-a");
     expect(session.ok && session.value?.tabs[0]?.dirtyContent).toBe("unsaved");
   });
@@ -77,7 +79,7 @@ describe("known workspaces store", () => {
     // And can be overwritten with a valid list again
     await store.rememberWorkspace("/repo/a", 1);
     const res = await store.loadKnownWorkspaces();
-    expect(res.ok && res.value).toEqual([{ path: "/repo/a", lastOpenedAt: 1 }]);
+    expect(res.ok && res.value).toEqual([{ path: path.resolve("/repo/a"), lastOpenedAt: 1 }]);
   });
 
   it("sorts by last visited or by folder name", () => {

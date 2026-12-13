@@ -20,7 +20,10 @@ afterEach(async () => {
 
 describe("@inkshine/shell Unix-socket single-instance IPC", () => {
   it("hands off CLI open paths to a running instance in milliseconds", async () => {
-    const sockPath = path.join(tmpDir, "inkshine-test.sock");
+    const sockPath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\inkshine-test-${process.pid}-${Date.now()}`
+        : path.join(tmpDir, "inkshine-test.sock");
     const received: CliOpenMessage[] = [];
     const server = await startControlServer(sockPath, (msg) => received.push(msg));
 

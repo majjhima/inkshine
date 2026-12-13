@@ -18,7 +18,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 async function git(cwd: string, ...args: string[]) {
-  await execFileAsync("git", args, {
+  await execFileAsync("git", ["-c", "core.autocrlf=false", ...args], {
     cwd,
     env: {
       ...process.env,
@@ -56,7 +56,7 @@ describe("@inkshine/host-server", () => {
   let info: HostServerInfo;
 
   beforeEach(async () => {
-    tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-host-test-"));
+    tmpBase = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-host-test-")));
     wsDir = path.join(tmpBase, "workspace");
     await fs.mkdir(path.join(wsDir, "notes"), { recursive: true });
     await fs.writeFile(
@@ -284,9 +284,19 @@ describe("@inkshine/host-server", () => {
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
         if (buffer.includes(needle)) return buffer;
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ value?: undefined; done: true }>((resolve) => {
+            timer = setTimeout(() => resolve({ done: true }), remaining);
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        });
+        if (next.done) break;
+        buffer += decoder.decode(next.value, { stream: true });
       }
       return buffer;
     };
@@ -296,7 +306,7 @@ describe("@inkshine/host-server", () => {
 
     // External modification on disk should arrive over SSE
     await fs.writeFile(path.join(wsDir, "README.md"), "# External Edit\n", "utf8");
-    const changeText = await waitForEvent("event: external-file");
+    const changeText = await waitForEvent("README.md");
     expect(changeText).toContain("event: external-file");
     expect(changeText).toContain("README.md");
 
@@ -501,7 +511,11 @@ describe("@inkshine/host-server", () => {
     await fs.writeFile(path.join(rootASub, "note.md"), "# Allowed Sub\n", "utf8");
     await fs.writeFile(path.join(secretDir, "private.md"), "# Secret\n", "utf8");
     // Symlink inside rootA pointing outside allowedRoots
-    await fs.symlink(secretDir, path.join(rootA, "escape-link"));
+    await fs.symlink(
+      secretDir,
+      path.join(rootA, "escape-link"),
+      process.platform === "win32" ? "junction" : undefined,
+    );
 
     const dirs = {
       config: path.join(tmpBase, "roots-config"),
@@ -748,7 +762,11 @@ describe("@inkshine/host-server", () => {
         path.join(dirs.data, "remote-hot-exit.json"),
         "utf8",
       );
-      expect(remoteHotExitRaw).toContain(await fs.realpath(rootASub));
+      const remoteHotExit = JSON.parse(remoteHotExitRaw) as {
+        windows?: Array<{ workspaceRoot?: string | null }>;
+      };
+      const canonicalRootASub = await fs.realpath(rootASub);
+      expect(remoteHotExit.windows?.some((w) => w.workspaceRoot === canonicalRootASub)).toBe(true);
     } finally {
       await scopedServer.stop();
     }

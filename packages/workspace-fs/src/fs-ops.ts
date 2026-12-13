@@ -140,7 +140,7 @@ export async function writeFileAtomic(
     const handle = await fs.open(tmp, "wx", targetMode ?? 0o666);
     try {
       await handle.writeFile(content, "utf8");
-      if (targetMode !== undefined) {
+      if (targetMode !== undefined && process.platform !== "win32") {
         await handle.chmod(targetMode);
       }
       await handle.sync();
@@ -217,7 +217,10 @@ export async function renameConfinedPath(
         const oldStat = await fs.lstat(safeOld.value).catch(() => null);
         // Allow case-only renames referencing the same inode on case-insensitive filesystems.
         const isSameInode =
-          oldStat !== null && oldStat.dev === destStat.dev && oldStat.ino === destStat.ino;
+          oldStat !== null &&
+          oldStat.ino !== 0 &&
+          oldStat.dev === destStat.dev &&
+          oldStat.ino === destStat.ino;
         if (!isSameInode) {
           return err({
             _tag: "ConflictError",

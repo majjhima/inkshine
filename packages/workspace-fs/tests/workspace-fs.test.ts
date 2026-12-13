@@ -40,10 +40,24 @@ describe("@inkshine/workspace-fs", () => {
     if (!traversal.ok) expect(traversal.error._tag).toBe("PathEscapeError");
 
     const linkPath = path.join(inside, "escape-link.txt");
-    await fs.symlink(outside, linkPath);
-    const symlinkRes = await confinePath(inside, linkPath);
-    expect(symlinkRes.ok).toBe(false);
-    if (!symlinkRes.ok) expect(symlinkRes.error._tag).toBe("PathEscapeError");
+    try {
+      await fs.symlink(outside, linkPath);
+      const symlinkRes = await confinePath(inside, linkPath);
+      expect(symlinkRes.ok).toBe(false);
+      if (!symlinkRes.ok) expect(symlinkRes.error._tag).toBe("PathEscapeError");
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+      const outsideDir = path.join(tmpRoot, "secret-dir");
+      await fs.mkdir(outsideDir, { recursive: true });
+      await fs.writeFile(path.join(outsideDir, "secret.txt"), "top-secret", "utf8");
+      const dirLink = path.join(inside, "escape-dir-link");
+      await fs.symlink(outsideDir, dirLink, "junction");
+      const junctionRes = await confinePath(inside, path.join(dirLink, "secret.txt"));
+      expect(junctionRes.ok).toBe(false);
+      if (!junctionRes.ok) expect(junctionRes.error._tag).toBe("PathEscapeError");
+    }
   });
 
   it("writes atomically, detects stale base hash conflicts, and trashes safely", async () => {
@@ -150,7 +164,10 @@ red = "#ea6962"
     const locked = path.join(tmpRoot, "locked");
     await fs.mkdir(locked, { recursive: true });
     await fs.writeFile(path.join(locked, "hidden.txt"), "secret\n", "utf8");
-    await fs.chmod(locked, 0o000);
+    const checkLocked = process.platform !== "win32" && process.getuid?.() !== 0;
+    if (checkLocked) {
+      await fs.chmod(locked, 0o000);
+    }
     try {
       const res = await listWorkspaceTree(tmpRoot);
       expect(res.ok).toBe(true);
@@ -158,11 +175,15 @@ red = "#ea6962"
         const names = res.value.map((n) => n.name);
         expect(names).toContain("keep.md");
         expect(names).not.toContain(".venv");
-        const lockedNode = res.value.find((n) => n.name === "locked");
-        expect(lockedNode?.children).toEqual([]);
+        if (checkLocked) {
+          const lockedNode = res.value.find((n) => n.name === "locked");
+          expect(lockedNode?.children).toEqual([]);
+        }
       }
     } finally {
-      await fs.chmod(locked, 0o755);
+      if (checkLocked) {
+        await fs.chmod(locked, 0o755);
+      }
     }
   });
 
@@ -288,7 +309,7 @@ red = "#ea6962"
     const realOwn = path.join(realWs, "own.md");
     await fs.writeFile(realNote, "original note\n", "utf8");
     await fs.writeFile(realOwn, "initial own\n", "utf8");
-    await fs.symlink(realWs, wsLink);
+    await fs.symlink(realWs, wsLink, process.platform === "win32" ? "junction" : undefined);
 
     const treeRes = await listWorkspaceTree(wsLink);
     expect(treeRes.ok).toBe(true);
@@ -391,14 +412,18 @@ red = "#ea6962"
       rootDir: wsDir,
     });
     expect(wrExec.ok).toBe(true);
-    expect((await fs.stat(scriptFile)).mode & 0o777).toBe(0o755);
+    if (process.platform !== "win32") {
+      expect((await fs.stat(scriptFile)).mode & 0o777).toBe(0o755);
+    }
 
     const secretFile = path.join(wsDir, ".env.secret");
     await fs.writeFile(secretFile, "KEY=1\n", { encoding: "utf8", mode: 0o600 });
     await fs.chmod(secretFile, 0o600);
     const wrSecret = await writeFileAtomic(secretFile, "KEY=2\n", null, { rootDir: wsDir });
     expect(wrSecret.ok).toBe(true);
-    expect((await fs.stat(secretFile)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await fs.stat(secretFile)).mode & 0o777).toBe(0o600);
+    }
 
     // renameConfinedPath rejects overwriting an existing destination
     const aPath = path.join(wsDir, "a.md");
@@ -427,6 +452,8 @@ red = "#ea6962"
       tabs: [],
     });
     expect(goodSave.ok).toBe(true);
-    expect((await fs.stat(path.join(tmpRoot, "data", "hot-exit.json"))).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await fs.stat(path.join(tmpRoot, "data", "hot-exit.json"))).mode & 0o777).toBe(0o600);
+    }
   });
 });

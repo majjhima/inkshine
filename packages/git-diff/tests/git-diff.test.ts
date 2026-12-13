@@ -9,7 +9,7 @@ import { LocalGitDiffAdapter } from "../src/index.ts";
 const execFileAsync = promisify(execFile);
 
 async function git(cwd: string, ...args: string[]) {
-  await execFileAsync("git", args, {
+  await execFileAsync("git", ["-c", "core.autocrlf=false", ...args], {
     cwd,
     env: {
       ...process.env,
@@ -24,7 +24,7 @@ async function git(cwd: string, ...args: string[]) {
 let tmpDir = "";
 
 beforeEach(async () => {
-  tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-git-test-"));
+  tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "inkshine-git-test-")));
 });
 
 afterEach(async () => {
@@ -126,20 +126,38 @@ describe("@inkshine/git-diff LocalGitDiffAdapter", () => {
     // Rejects symlink escaping outside git workspace in both fileDiffPair and line counting
     const outsideTarget = path.join(path.dirname(tmpDir), "outside-secret.txt");
     await fs.writeFile(outsideTarget, "secret-line-1\nsecret-line-2\n", "utf8");
+    const outsideDir = path.join(path.dirname(tmpDir), "outside-secret-dir");
+    let leakRel = "leak-link.txt";
     try {
-      await fs.symlink(outsideTarget, path.join(tmpDir, "leak-link.txt"));
-      const symDiff = await adapter.getFileDiffPair(tmpDir, "leak-link.txt");
+      try {
+        await fs.symlink(outsideTarget, path.join(tmpDir, leakRel));
+      } catch (err) {
+        if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+          throw err;
+        }
+        await fs.mkdir(outsideDir, { recursive: true });
+        await fs.writeFile(
+          path.join(outsideDir, "secret.txt"),
+          "secret-line-1\nsecret-line-2\n",
+          "utf8",
+        );
+        await fs.symlink(outsideDir, path.join(tmpDir, "leak-dir"), "junction");
+        leakRel = "leak-dir/secret.txt";
+      }
+
+      const symDiff = await adapter.getFileDiffPair(tmpDir, leakRel);
       expect(symDiff.ok).toBe(false);
       if (!symDiff.ok) expect(symDiff.error._tag).toBe("PathEscapeError");
 
       const symStats = await adapter.getWorkingTreeStats(tmpDir);
       expect(symStats.ok).toBe(true);
       if (symStats.ok) {
-        const entry = symStats.value.find((s) => s.filePath === "leak-link.txt");
+        const entry = symStats.value.find((s) => s.filePath === leakRel);
         expect(entry?.added ?? 0).toBe(0);
       }
     } finally {
       await fs.rm(outsideTarget, { force: true });
+      await fs.rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

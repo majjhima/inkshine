@@ -149,10 +149,12 @@ describe("remote-host-shim", () => {
     expect(enabled.shimPath).toBe(path.join(dirs.data, "bin", "inkshine-host"));
     expect(enabled.scriptPath).toBe(path.join(dirs.data, "host", "inkshine-host.cjs"));
 
-    const { stdout } = await execFileAsync(enabled.shimPath, ["--workspace", "hello world"]);
-    const parsed = JSON.parse(stdout.trim()) as { runAsNode: string; args: string[] };
-    expect(parsed.runAsNode).toBe("1");
-    expect(parsed.args).toEqual(["--workspace", "hello world"]);
+    if (process.platform !== "win32") {
+      const { stdout } = await execFileAsync(enabled.shimPath, ["--workspace", "hello world"]);
+      const parsed = JSON.parse(stdout.trim()) as { runAsNode: string; args: string[] };
+      expect(parsed.runAsNode).toBe("1");
+      expect(parsed.args).toEqual(["--workspace", "hello world"]);
+    }
 
     // Turning off removes the Inkshine-managed shim
     const disabled = syncRemoteHostShim({
@@ -180,5 +182,52 @@ describe("remote-host-shim", () => {
       env: { INKSHINE_CONFIG_DIR: dirs.config },
     });
     expect(await fs.readFile(enabled.shimPath, "utf8")).toContain("echo custom");
+
+    if (process.platform === "win32") {
+      const winEnabled = syncRemoteHostShim({
+        enabled: true,
+        dirs,
+        bundledHostScriptPath: bundledScript,
+        execPath: process.execPath,
+        platform: "win32",
+        homeDir: tmpBase,
+        env: { INKSHINE_CONFIG_DIR: dirs.config },
+      });
+      expect(winEnabled.installed).toBe(true);
+      expect(winEnabled.shimPath).toBe(path.join(dirs.data, "bin", "inkshine-host.cmd"));
+      const { stdout: winStdout } = await execFileAsync("cmd.exe", [
+        "/c",
+        winEnabled.shimPath,
+        "--workspace",
+        "hello world",
+      ]);
+      const winParsed = JSON.parse(winStdout.trim()) as { runAsNode: string; args: string[] };
+      expect(winParsed.args).toEqual(["--workspace", "hello world"]);
+
+      const winDisabled = syncRemoteHostShim({
+        enabled: false,
+        dirs,
+        bundledHostScriptPath: bundledScript,
+        execPath: process.execPath,
+        platform: "win32",
+        homeDir: tmpBase,
+        env: { INKSHINE_CONFIG_DIR: dirs.config },
+      });
+      expect(winDisabled.installed).toBe(false);
+      await expect(fs.stat(winEnabled.shimPath)).rejects.toThrow();
+
+      await fs.mkdir(path.dirname(winEnabled.shimPath), { recursive: true });
+      await fs.writeFile(winEnabled.shimPath, "@echo off\r\necho custom\r\n", "utf8");
+      syncRemoteHostShim({
+        enabled: false,
+        dirs,
+        bundledHostScriptPath: bundledScript,
+        execPath: process.execPath,
+        platform: "win32",
+        homeDir: tmpBase,
+        env: { INKSHINE_CONFIG_DIR: dirs.config },
+      });
+      expect(await fs.readFile(winEnabled.shimPath, "utf8")).toContain("echo custom");
+    }
   });
 });
