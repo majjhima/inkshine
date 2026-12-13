@@ -63,10 +63,13 @@ win:
       arch:
         - x64
   icon: ../packages/shell/assets/inkshine.ico
-  artifactName: Inkshine-${version}-windows-${arch}-${target}.${ext}
 
 nsis:
+  artifactName: Inkshine-${version}-windows-${arch}-nsis.${ext}
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+
+portable:
+  artifactName: Inkshine-${version}-windows-${arch}-portable.${ext}
