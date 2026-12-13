@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Inkshine
+Comment=Fast, lightweight Markdown and code editor for AI-assisted projects
+Icon=inkshine
+Exec=inkshine %F
+Terminal=false
+Categories=TextEditor;Development;Utility;
+MimeType=text/markdown;text/plain;
+StartupWMClass=inkshine

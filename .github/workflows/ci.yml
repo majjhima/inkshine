@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm audit --prod --audit-level=high
+      - if: runner.os == 'Linux'
+        run: pnpm stage:desktop
+
+  e2e-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm --dir packaging install --frozen-lockfile
+      - run: pnpm --dir packaging exec install-electron
+      - name: Run Electron E2E suite
+        env:
+          INKSHINE_E2E_NO_SANDBOX: "1"
+          INKSHINE_E2E_DISABLE_GPU: "1"
+        run: |
+          xvfb-run --auto-servernum \
+            env INKSHINE_ELECTRON_BIN="$PWD/packaging/node_modules/electron/dist/electron" \
+            pnpm test:e2e

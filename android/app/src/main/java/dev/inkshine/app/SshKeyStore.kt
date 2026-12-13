@@ -1,0 +1,509 @@
+package dev.inkshine.app
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.KeyPair
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.Security
+import java.util.Base64
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+object SshCryptoProvider {
+  private val lock = Any()
+
+  fun ensureRegistered() {
+    synchronized(lock) {
+      val current = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME)
+      if (current != null && current.javaClass == BouncyCastleProvider::class.java) {
+        return
+      }
+      if (current != null) {
+        Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
+      }
+      Security.addProvider(BouncyCastleProvider())
+    }
+  }
+}
+
+interface KeyByteCipher {
+  fun encrypt(plain: ByteArray): ByteArray
+  fun decrypt(ciphertext: ByteArray): ByteArray
+}
+
+class AndroidKeyStoreCipher(
+  private val alias: String = "inkshine_ssh_key_wrap_v1",
+) : KeyByteCipher {
+  override fun encrypt(plain: ByteArray): ByteArray {
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+    val iv = cipher.iv
+    val sealed = cipher.doFinal(plain)
+    val out = ByteArray(1 + iv.size + sealed.size)
+    out[0] = iv.size.toByte()
+    System.arraycopy(iv, 0, out, 1, iv.size)
+    System.arraycopy(sealed, 0, out, 1 + iv.size, sealed.size)
+    return out
+  }
+
+  override fun decrypt(ciphertext: ByteArray): ByteArray {
+    if (ciphertext.size < 2) throw IllegalArgumentException("Corrupt encrypted key blob")
+    val ivLen = ciphertext[0].toInt() and 0xff
+    if (ivLen < 8 || ciphertext.size <= 1 + ivLen) {
+      throw IllegalArgumentException("Invalid AES-GCM header")
+    }
+    val iv = ciphertext.copyOfRange(1, 1 + ivLen)
+    val payload = ciphertext.copyOfRange(1 + ivLen, ciphertext.size)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+    return cipher.doFinal(payload)
+  }
+
+  private fun getOrCreateSecretKey(): SecretKey {
+    val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    val existing = ks.getKey(alias, null) as? SecretKey
+    if (existing != null) return existing
+    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+    val spec = KeyGenParameterSpec.Builder(
+      alias,
+      KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    )
+      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+      .setKeySize(256)
+      .build()
+    generator.init(spec)
+    return generator.generateKey()
+  }
+}
+
+data class SshKeyMetadata(
+  val id: String,
+  val name: String,
+  val keyType: String,
+  val encrypted: Boolean,
+  val fingerprint: String?,
+  val createdAt: Long,
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("name", name)
+    put("keyType", keyType)
+    put("encrypted", encrypted)
+    if (fingerprint != null) put("fingerprint", fingerprint)
+    put("createdAt", createdAt)
+  }
+
+  companion object {
+    fun fromJson(obj: JSONObject): SshKeyMetadata? {
+      val id = obj.optString("id").trim()
+      val name = obj.optString("name").trim()
+      if (id.isEmpty() || name.isEmpty()) return null
+      return SshKeyMetadata(
+        id = id,
+        name = name,
+        keyType = obj.optString("keyType", "unknown"),
+        encrypted = obj.optBoolean("encrypted", false),
+        fingerprint = obj.optString("fingerprint").takeIf { it.isNotEmpty() },
+        createdAt = obj.optLong("createdAt", 0L),
+      )
+    }
+  }
+}
+
+data class SshHostProfileRecord(
+  val id: String,
+  val name: String,
+  val host: String,
+  val port: Int,
+  val username: String,
+  val keyId: String? = null,
+  val identityFileHint: String? = null,
+  val proxyJump: String? = null,
+  val workspace: String? = null,
+  val remotePlatform: String = "auto",
+  val lastConnectedAt: Long? = null,
+) {
+  fun toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("name", name)
+    put("host", host)
+    put("port", port)
+    put("username", username)
+    if (!keyId.isNullOrBlank()) put("keyId", keyId)
+    if (!identityFileHint.isNullOrBlank()) put("identityFileHint", identityFileHint)
+    if (!proxyJump.isNullOrBlank()) put("proxyJump", proxyJump)
+    if (!workspace.isNullOrBlank()) put("workspace", workspace)
+    put("remotePlatform", remotePlatform.ifBlank { "auto" })
+    if (lastConnectedAt != null && lastConnectedAt > 0L) put("lastConnectedAt", lastConnectedAt)
+  }
+
+  companion object {
+    fun fromJson(obj: JSONObject): SshHostProfileRecord? {
+      val id = obj.optString("id").trim()
+      val name = obj.optString("name").trim()
+      val host = obj.optString("host").trim()
+      if (id.isEmpty() || name.isEmpty() || host.isEmpty()) return null
+      val port = obj.optInt("port", 22).coerceIn(1, 65535)
+      return SshHostProfileRecord(
+        id = id,
+        name = name,
+        host = host,
+        port = port,
+        username = obj.optString("username", ""),
+        keyId = obj.optString("keyId").takeIf { it.isNotBlank() },
+        identityFileHint = obj.optString("identityFileHint").takeIf { it.isNotBlank() },
+        proxyJump = obj.optString("proxyJump").takeIf { it.isNotBlank() },
+        workspace = obj.optString("workspace").takeIf { it.isNotBlank() },
+        remotePlatform = obj.optString("remotePlatform", "auto").ifBlank { "auto" },
+        lastConnectedAt = obj.optLong("lastConnectedAt", 0L).takeIf { it > 0L },
+      )
+    }
+  }
+}
+
+class SshKeyStore(
+  baseDir: File,
+  private val cipher: KeyByteCipher = AndroidKeyStoreCipher(),
+) {
+  private val sshDir = File(baseDir, "ssh")
+  private val keysDir = File(sshDir, "keys")
+  private val keysMetaFile = File(sshDir, "keys.json")
+  private val profilesFile = File(sshDir, "profiles.json")
+  val knownHostsFile = File(sshDir, "known_hosts")
+
+  private val lock = Any()
+
+  init {
+    sshDir.mkdirs()
+    keysDir.mkdirs()
+  }
+
+  fun ensureKnownHostsFile(): File {
+    synchronized(lock) {
+      if (!knownHostsFile.exists()) {
+        sshDir.mkdirs()
+        knownHostsFile.writeText("", Charsets.UTF_8)
+      }
+      return knownHostsFile
+    }
+  }
+
+  fun listKeys(): List<SshKeyMetadata> {
+    synchronized(lock) {
+      return loadKeysLocked()
+    }
+  }
+
+  fun findKey(keyId: String): SshKeyMetadata? {
+    synchronized(lock) {
+      return loadKeysLocked().firstOrNull { it.id == keyId }
+    }
+  }
+
+  fun importPrivateKey(name: String, rawBytes: ByteArray): SshKeyMetadata {
+    SshCryptoProvider.ensureRegistered()
+    val cleanName = name.trim().ifEmpty { "id_ssh" }
+    val inspectCopy = rawBytes.copyOf()
+    val jsch = JSch()
+    val pair = try {
+      KeyPair.load(jsch, inspectCopy, null)
+    } finally {
+      inspectCopy.fill(0)
+    }
+    try {
+      val encrypted = pair.isEncrypted
+      val keyType = when (pair.keyType) {
+        KeyPair.ED25519 -> "ed25519"
+        KeyPair.ED448 -> "ed448"
+        KeyPair.RSA -> "rsa"
+        KeyPair.ECDSA -> "ecdsa"
+        KeyPair.DSA -> "dsa"
+        else -> pair.keyTypeString?.lowercase() ?: "ssh"
+      }
+      val fingerprint = runCatching {
+        val blob = pair.publicKeyBlob
+        if (blob != null && blob.isNotEmpty()) {
+          sha256Fingerprint(blob)
+        } else {
+          pair.fingerPrint
+        }
+      }.getOrNull()
+
+      val id = UUID.randomUUID().toString()
+      val encryptedBlob = cipher.encrypt(rawBytes)
+      synchronized(lock) {
+        keysDir.mkdirs()
+        writeAtomicBytes(File(keysDir, "$id.enc"), encryptedBlob)
+        val created = SshKeyMetadata(
+          id = id,
+          name = cleanName,
+          keyType = keyType,
+          encrypted = encrypted,
+          fingerprint = fingerprint,
+          createdAt = System.currentTimeMillis(),
+        )
+        val next = listOf(created) + loadKeysLocked()
+        saveKeysLocked(next)
+        return created
+      }
+    } finally {
+      pair.dispose()
+    }
+  }
+
+  private fun resolveKeyFile(keyId: String): File? {
+    if (!KEY_ID_REGEX.matches(keyId)) return null
+    val canonicalDir = keysDir.canonicalFile
+    val target = File(keysDir, "$keyId.enc").canonicalFile
+    if (target.parentFile != canonicalDir) return null
+    return target
+  }
+
+  fun loadPrivateKeyBytes(keyId: String): ByteArray? {
+    synchronized(lock) {
+      val blobFile = resolveKeyFile(keyId) ?: return null
+      if (!blobFile.isFile) return null
+      val sealed = blobFile.readBytes()
+      return cipher.decrypt(sealed)
+    }
+  }
+
+  fun deleteKey(keyId: String) {
+    synchronized(lock) {
+      val blobFile = resolveKeyFile(keyId) ?: return
+      blobFile.delete()
+      val next = loadKeysLocked().filterNot { it.id == keyId }
+      saveKeysLocked(next)
+      // Clear key references on profiles using the deleted key
+      val updatedProfiles = loadProfilesLocked().map { p ->
+        if (p.keyId == keyId) p.copy(keyId = null) else p
+      }
+      saveProfilesLocked(updatedProfiles)
+    }
+  }
+
+  fun listProfiles(): List<SshHostProfileRecord> {
+    synchronized(lock) {
+      return loadProfilesLocked()
+    }
+  }
+
+  fun findProfile(profileId: String): SshHostProfileRecord? {
+    synchronized(lock) {
+      return loadProfilesLocked().firstOrNull { it.id == profileId }
+    }
+  }
+
+  fun saveProfile(record: SshHostProfileRecord): SshHostProfileRecord {
+    synchronized(lock) {
+      val current = loadProfilesLocked()
+      val id = record.id.trim().ifEmpty { UUID.randomUUID().toString() }
+      val clean = record.copy(
+        id = id,
+        name = record.name.trim().ifEmpty { record.host.trim() },
+        host = record.host.trim(),
+        port = record.port.coerceIn(1, 65535),
+        username = record.username.trim(),
+        keyId = record.keyId?.trim()?.takeIf { it.isNotEmpty() },
+        identityFileHint = record.identityFileHint?.trim()?.takeIf { it.isNotEmpty() },
+        proxyJump = record.proxyJump?.trim()?.takeIf { it.isNotEmpty() },
+        workspace = record.workspace?.trim()?.takeIf { it.isNotEmpty() },
+        remotePlatform = record.remotePlatform.ifBlank { "auto" },
+      )
+      val next = listOf(clean) + current.filterNot { it.id == id }
+      saveProfilesLocked(next)
+      return clean
+    }
+  }
+
+  fun deleteProfile(profileId: String) {
+    synchronized(lock) {
+      val next = loadProfilesLocked().filterNot { it.id == profileId }
+      saveProfilesLocked(next)
+    }
+  }
+
+  fun importSshConfig(configText: String): List<SshHostProfileRecord> {
+    val parsed = SshConfigParser.parseConfig(configText)
+    synchronized(lock) {
+      val keys = loadKeysLocked()
+      val existing = loadProfilesLocked().toMutableList()
+      for (entry in parsed) {
+        val hintBase = entry.identityFile
+          ?.substringAfterLast('/')
+          ?.substringAfterLast('\\')
+          ?.trim()
+        val matchedKeyId = hintBase?.let { base ->
+          keys.firstOrNull { it.name.equals(base, ignoreCase = true) }?.id
+        }
+        val matchIdx = existing.indexOfFirst {
+          it.name.equals(entry.name, ignoreCase = true) ||
+            (it.host == entry.hostName && it.port == entry.port && it.username == entry.user)
+        }
+        if (matchIdx >= 0) {
+          val prev = existing[matchIdx]
+          existing[matchIdx] = prev.copy(
+            name = entry.name,
+            host = entry.hostName,
+            port = entry.port,
+            username = entry.user.ifEmpty { prev.username },
+            keyId = prev.keyId ?: matchedKeyId,
+            identityFileHint = entry.identityFile ?: prev.identityFileHint,
+            proxyJump = entry.proxyJump ?: prev.proxyJump,
+          )
+        } else {
+          existing.add(
+            0,
+            SshHostProfileRecord(
+              id = UUID.randomUUID().toString(),
+              name = entry.name,
+              host = entry.hostName,
+              port = entry.port,
+              username = entry.user,
+              keyId = matchedKeyId,
+              identityFileHint = entry.identityFile,
+              proxyJump = entry.proxyJump,
+            ),
+          )
+        }
+      }
+      saveProfilesLocked(existing)
+      return existing
+    }
+  }
+
+  fun forgetKnownHost(host: String, port: Int): Boolean {
+    synchronized(lock) {
+      val file = ensureKnownHostsFile()
+      val cleanHost = host.trim()
+      val canonical = canonicalKnownHostName(cleanHost, port)
+      val matchTargets = if (port == 22) {
+        setOf(cleanHost, "[$cleanHost]:22")
+      } else {
+        setOf(canonical)
+      }
+
+      val beforeLines = file.readLines(Charsets.UTF_8)
+      val repoChanged = runCatching {
+        val jsch = JSch()
+        jsch.setKnownHosts(file.absolutePath)
+        val repo = jsch.hostKeyRepository
+        val beforeRepoCount = repo.getHostKey()?.size ?: 0
+        for (target in matchTargets) {
+          repo.remove(target, null)
+        }
+        val afterRepoCount = repo.getHostKey()?.size ?: 0
+        beforeRepoCount != afterRepoCount
+      }.getOrDefault(false)
+
+      var modified = false
+      val retained = ArrayList<String>(beforeLines.size)
+      for (line in beforeLines) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+          retained.add(line)
+          continue
+        }
+        val splitIdx = trimmed.indexOfFirst { it == ' ' || it == '\t' }
+        if (splitIdx <= 0) {
+          retained.add(line)
+          continue
+        }
+        val hostField = trimmed.substring(0, splitIdx)
+        val rest = trimmed.substring(splitIdx)
+        val tokens = hostField.split(',')
+        val filteredTokens = tokens.filterNot { it in matchTargets }
+        if (filteredTokens.size != tokens.size) {
+          modified = true
+          if (filteredTokens.isNotEmpty()) {
+            retained.add(filteredTokens.joinToString(",") + rest)
+          }
+        } else {
+          retained.add(line)
+        }
+      }
+
+      if (modified) {
+        val text = if (retained.isEmpty()) "" else retained.joinToString("\n") + "\n"
+        writeAtomicBytes(file, text.toByteArray(Charsets.UTF_8))
+      }
+      return modified || repoChanged
+    }
+  }
+
+  private fun loadKeysLocked(): List<SshKeyMetadata> {
+    if (!keysMetaFile.isFile) return emptyList()
+    return try {
+      val arr = JSONArray(keysMetaFile.readText(Charsets.UTF_8))
+      (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { obj -> SshKeyMetadata.fromJson(obj) } }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  private fun saveKeysLocked(keys: List<SshKeyMetadata>) {
+    val arr = JSONArray()
+    keys.forEach { arr.put(it.toJson()) }
+    writeAtomicBytes(keysMetaFile, (arr.toString(2) + "\n").toByteArray(Charsets.UTF_8))
+  }
+
+  private fun loadProfilesLocked(): List<SshHostProfileRecord> {
+    if (!profilesFile.isFile) return emptyList()
+    return try {
+      val arr = JSONArray(profilesFile.readText(Charsets.UTF_8))
+      (0 until arr.length()).mapNotNull {
+        arr.optJSONObject(it)?.let { obj -> SshHostProfileRecord.fromJson(obj) }
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  private fun saveProfilesLocked(profiles: List<SshHostProfileRecord>) {
+    val arr = JSONArray()
+    profiles.forEach { arr.put(it.toJson()) }
+    writeAtomicBytes(profilesFile, (arr.toString(2) + "\n").toByteArray(Charsets.UTF_8))
+  }
+
+  private fun writeAtomicBytes(target: File, data: ByteArray) {
+    target.parentFile?.mkdirs()
+    val tmp = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
+    tmp.writeBytes(data)
+    if (!tmp.renameTo(target)) {
+      target.writeBytes(data)
+      tmp.delete()
+    }
+  }
+
+  companion object {
+    private val KEY_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,128}$")
+
+    fun canonicalKnownHostName(host: String, port: Int): String {
+      val clean = host.trim()
+      return if (port == 22) clean else "[$clean]:$port"
+    }
+
+    fun sha256Fingerprint(publicKeyBlob: ByteArray): String {
+      val digest = MessageDigest.getInstance("SHA-256").digest(publicKeyBlob)
+      val b64 = Base64.getEncoder().withoutPadding().encodeToString(digest)
+      return "SHA256:$b64"
+    }
+
+    fun generateSessionTokenHex(numBytes: Int = 32): String {
+      val bytes = ByteArray(numBytes)
+      SecureRandom().nextBytes(bytes)
+      return bytes.joinToString("") { "%02x".format(it) }
+    }
+  }
+}

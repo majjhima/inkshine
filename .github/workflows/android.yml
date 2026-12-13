@@ -1,0 +1,59 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "packages/contracts/**"
+      - "packages/editor-core/**"
+      - "packages/ui/**"
+      - "packages/workspace-fs/**"
+      - "packages/git-diff/**"
+      - "packages/review-store/**"
+      - "packages/host-server/**"
+      - "scripts/sync-android-assets.mjs"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "packages/contracts/**"
+      - "packages/editor-core/**"
+      - "packages/ui/**"
+      - "packages/workspace-fs/**"
+      - "packages/git-diff/**"
+      - "packages/review-store/**"
+      - "packages/host-server/**"
+      - "scripts/sync-android-assets.mjs"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm android:sync-assets
+      - name: Run Kotlin unit tests and build debug APK
+        run: gradle -p android --no-daemon testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: inkshine-android-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

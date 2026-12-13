@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="inkshine_bg" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#393643"/>
+      <stop offset="100%" stop-color="#26242E"/>
+    </linearGradient>
+    <linearGradient id="inkshine_crescent" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF0BE"/>
+      <stop offset="55%" stop-color="#F4C162"/>
+      <stop offset="100%" stop-color="#D48E24"/>
+    </linearGradient>
+    <radialGradient id="inkshine_ink" cx="55" cy="54" r="36.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191822"/>
+      <stop offset="55%" stop-color="#0B0C10"/>
+      <stop offset="100%" stop-color="#06070A"/>
+    </radialGradient>
+    <linearGradient id="inkshine_meniscus" x1="48.8" y1="48.8" x2="80.9" y2="80.9" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5EFE4" stop-opacity="0.64"/>
+      <stop offset="46%" stop-color="#EEE9E0" stop-opacity="0.56"/>
+      <stop offset="68%" stop-color="#DFDAE2" stop-opacity="0.44"/>
+      <stop offset="88%" stop-color="#CFCAD8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#CFCAD8" stop-opacity="0.24"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#inkshine_bg)"/>
+  <rect x="7.5" y="7.5" width="113" height="113" rx="26.5" stroke="#08090C" stroke-width="3"/>
+  <g fill="#08090C">
+    <polygon points="64,12.5 57.2,31.8 70.8,31.8"/>
+    <polygon points="100.4,27.6 82,36.4 91.6,46"/>
+    <polygon points="115.5,64 96.2,57.2 96.2,70.8"/>
+    <polygon points="100.4,100.4 91.6,82 82,91.6"/>
+    <polygon points="64,115.5 70.8,96.2 57.2,96.2"/>
+    <polygon points="27.6,100.4 46,91.6 36.4,82"/>
+    <polygon points="12.5,64 31.8,70.8 31.8,57.2"/>
+    <polygon points="27.6,27.6 36.4,46 46,36.4"/>
+  </g>
+  <g stroke="#EDA940" stroke-width="2.7" stroke-linecap="round">
+    <line x1="82.6" y1="19.2" x2="78.2" y2="29.8"/>
+    <line x1="108.8" y1="45.4" x2="98.2" y2="49.8"/>
+    <line x1="108.8" y1="82.6" x2="98.2" y2="78.2"/>
+    <line x1="82.6" y1="108.8" x2="78.2" y2="98.2"/>
+    <line x1="45.4" y1="108.8" x2="49.8" y2="98.2"/>
+    <line x1="19.2" y1="82.6" x2="29.8" y2="78.2"/>
+    <line x1="19.2" y1="45.4" x2="29.8" y2="49.8"/>
+    <line x1="45.4" y1="19.2" x2="49.8" y2="29.8"/>
+  </g>
+  <circle cx="62.3" cy="62.3" r="30" fill="url(#inkshine_crescent)"/>
+  <circle cx="65.2" cy="65.2" r="28" fill="url(#inkshine_ink)" stroke="#4E4B5B" stroke-width="1.4"/>
+  <path fill-rule="evenodd" d="M42.20 64.55 A 22.35 22.35 0 1 0 86.90 64.55 A 22.35 22.35 0 1 0 42.20 64.55 Z M44.25 65.25 A 21.00 21.00 0 1 0 86.25 65.25 A 21.00 21.00 0 1 0 44.25 65.25 Z" fill="url(#inkshine_meniscus)"/>
+</svg>

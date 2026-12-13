@@ -1,0 +1,72 @@
+appId: dev.inkshine.app
+productName: Inkshine
+copyright: Copyright (c) 2026 Matthew S. Moore
+electronVersion: 44.12.2
+asar: true
+asarUnpack:
+  - host/**
+npmRebuild: false
+
+directories:
+  app: ../dist/desktop-app
+  output: ../release
+
+fileAssociations:
+  - ext: md
+    name: Markdown Document
+    role: Editor
+  - ext: markdown
+    name: Markdown Document
+    role: Editor
+  - ext: mdx
+    name: MDX Document
+    role: Editor
+  - ext: txt
+    name: Plain Text Document
+    role: Editor
+
+linux:
+  target:
+    - AppImage
+    - deb
+  executableName: inkshine
+  category: Utility;TextEditor;Development;
+  icon: ../packages/shell/assets/inkshine-1024.png
+  artifactName: Inkshine-${version}-linux-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Inkshine
+      Comment: Fast, lightweight Markdown and code editor for AI-assisted projects
+      StartupWMClass: inkshine
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  category: public.app-category.developer-tools
+  icon: ../packages/shell/assets/inkshine-1024.png
+  identity: null
+  artifactName: Inkshine-${version}-macos-${arch}.${ext}
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: ../packages/shell/assets/inkshine.ico
+  artifactName: Inkshine-${version}-windows-${arch}-${target}.${ext}
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

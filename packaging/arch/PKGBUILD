@@ -1,0 +1,57 @@
+# Maintainer: Matthew S. Moore <majjhima@makaioshine.com>
+pkgname=inkshine
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast, lightweight standalone Markdown and code editor built for AI-assisted projects"
+arch=('any')
+url="https://github.com/majjhima/inkshine"
+license=('MIT')
+depends=('electron' 'nodejs')
+makedepends=('pnpm')
+optdepends=(
+  'ripgrep: fast folder-wide search'
+  'git: working-tree diff panel'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Replace with the release tarball checksum when publishing to AUR / Omarchy.
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  pnpm install --frozen-lockfile
+  pnpm build
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -dm755 "${pkgdir}/usr/lib/inkshine/shell/bin"
+  install -dm755 "${pkgdir}/usr/lib/inkshine/shell/dist"
+  install -dm755 "${pkgdir}/usr/lib/inkshine/shell/assets"
+  install -dm755 "${pkgdir}/usr/lib/inkshine/ui"
+  install -dm755 "${pkgdir}/usr/lib/inkshine/host"
+  install -dm755 "${pkgdir}/usr/bin"
+
+  install -Dm755 packages/shell/bin/inkshine.mjs "${pkgdir}/usr/lib/inkshine/shell/bin/inkshine.mjs"
+  install -Dm644 packages/shell/bin/args.mjs "${pkgdir}/usr/lib/inkshine/shell/bin/args.mjs"
+  install -Dm644 packages/shell/package.json "${pkgdir}/usr/lib/inkshine/shell/package.json"
+  install -Dm644 packages/shell/dist/main.cjs "${pkgdir}/usr/lib/inkshine/shell/dist/main.cjs"
+  install -Dm644 packages/shell/dist/preload.cjs "${pkgdir}/usr/lib/inkshine/shell/dist/preload.cjs"
+  install -Dm644 packages/shell/assets/inkshine.png "${pkgdir}/usr/lib/inkshine/shell/assets/inkshine.png"
+  install -Dm644 packages/shell/assets/inkshine.svg "${pkgdir}/usr/lib/inkshine/shell/assets/inkshine.svg"
+  install -Dm644 packages/shell/assets/inkshine.desktop "${pkgdir}/usr/lib/inkshine/shell/assets/inkshine.desktop"
+
+  cp -r packages/ui/dist "${pkgdir}/usr/lib/inkshine/ui/dist"
+  install -Dm755 packages/host-server/dist/inkshine-host.cjs "${pkgdir}/usr/lib/inkshine/host/inkshine-host.cjs"
+
+  ln -s /usr/lib/inkshine/shell/bin/inkshine.mjs "${pkgdir}/usr/bin/inkshine"
+  ln -s /usr/lib/inkshine/shell/bin/inkshine.mjs "${pkgdir}/usr/bin/is"
+  ln -s /usr/lib/inkshine/host/inkshine-host.cjs "${pkgdir}/usr/bin/inkshine-host"
+
+  install -Dm644 packages/shell/assets/inkshine.desktop "${pkgdir}/usr/share/applications/inkshine.desktop"
+  install -Dm644 packages/shell/assets/inkshine.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/inkshine.svg"
+  install -Dm644 packages/shell/assets/inkshine.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/inkshine.png"
+  install -Dm644 packages/shell/assets/inkshine-1024.png "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/inkshine.png"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+}

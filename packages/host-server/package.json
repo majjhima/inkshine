@@ -1,0 +1,25 @@
+{
+  "name": "@inkshine/host-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "inkshine-host": "./dist/inkshine-host.cjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@inkshine/contracts": "workspace:*",
+    "@inkshine/git-diff": "workspace:*",
+    "@inkshine/review-store": "workspace:*",
+    "@inkshine/workspace-fs": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.4"
+  }
+}

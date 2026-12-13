@@ -1,0 +1,44 @@
+FROM docker.io/library/node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    dbus \
+    fonts-dejavu-core \
+    git \
+    libasound2 \
+    libatk-bridge2.0-0 \
+    libatk1.0-0 \
+    libcairo2 \
+    libcups2 \
+    libdrm2 \
+    libexpat1 \
+    libgbm1 \
+    libglib2.0-0 \
+    libgtk-3-0 \
+    libnspr4 \
+    libnss3 \
+    libpango-1.0-0 \
+    libx11-6 \
+    libx11-xcb1 \
+    libxcb1 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxkbcommon0 \
+    libxrandr2 \
+    libxshmfence1 \
+    libxss1 \
+    libxtst6 \
+    ripgrep \
+    xauth \
+    xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g pnpm@12.25.1
+
+WORKDIR /opt/inkshine-e2e
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile && ./node_modules/.bin/install-electron && chmod -R a+rX /opt/inkshine-e2e
+
+WORKDIR /workspace

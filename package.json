@@ -1,0 +1,40 @@
+{
+  "name": "inkshine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fast, lightweight standalone Markdown and code editor built for AI-assisted projects.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @inkshine/ui build && pnpm --filter @inkshine/shell build && pnpm --filter @inkshine/host-server build",
+    "build:host-server": "pnpm --filter @inkshine/host-server build",
+    "android:sync-assets": "node scripts/sync-android-assets.mjs",
+    "android:build": "node scripts/build-android-podman.mjs",
+    "android:build:release": "node scripts/build-android-podman.mjs --release",
+    "stage:desktop": "node scripts/stage-desktop.mjs",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/ui/dist','packages/shell/dist','packages/host-server/dist','dist']){fs.rmSync(p,{recursive:true,force:true});}\"",
+    "dev": "pnpm --filter @inkshine/ui dev",
+    "start": "node packages/shell/bin/inkshine.mjs",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "notices": "node scripts/generate-notices.mjs",
+    "test": "vitest run",
+    "bench": "node tests/bench-editor.mjs",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "test:e2e:container": "node scripts/e2e-podman.mjs",
+    "test:e2e:host": "node tests/e2e-electron.mjs",
+    "test:e2e:android": "node scripts/run-android-e2e.mjs",
+    "test:e2e:android:container": "node scripts/e2e-android-podman.mjs",
+    "test:e2e:android:waydroid": "node tests/e2e-android-waydroid.mjs",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.15.0",
+    "playwright-core": "^1.52.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  },
+  "packageManager": "pnpm@12.25.1"
+}

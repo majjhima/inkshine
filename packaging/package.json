@@ -1,0 +1,15 @@
+{
+  "name": "inkshine-packaging",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dist:dir": "electron-builder --config electron-builder.yml --dir",
+    "dist:linux": "electron-builder --config electron-builder.yml --linux",
+    "dist:mac": "electron-builder --config electron-builder.yml --mac",
+    "dist:win": "electron-builder --config electron-builder.yml --win"
+  },
+  "devDependencies": {
+    "electron": "44.12.2",
+    "electron-builder": "26.18.0"
+  }
+}

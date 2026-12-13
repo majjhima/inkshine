@@ -1,0 +1,90 @@
+FROM docker.io/library/node:22-bookworm-slim AS node22
+
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    unzip \
+    openjdk-17-jdk-headless \
+    git \
+    ripgrep \
+    openssh-server \
+    openssh-client \
+    libasound2t64 \
+    libpulse0 \
+    libnss3 \
+    libnspr4 \
+    libgl1 \
+    libegl1 \
+    libgbm1 \
+    libglib2.0-0 \
+    libdbus-1-3 \
+    libfontconfig1 \
+    libx11-6 \
+    libx11-xcb1 \
+    libxcb1 \
+    libxcb-cursor0 \
+    libxcb-icccm4 \
+    libxcb-image0 \
+    libxcb-keysyms1 \
+    libxcb-randr0 \
+    libxcb-render-util0 \
+    libxcb-shape0 \
+    libxcb-shm0 \
+    libxcb-sync1 \
+    libxcb-xfixes0 \
+    libxcb-xinerama0 \
+    libxcomposite1 \
+    libxcursor1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxi6 \
+    libxrandr2 \
+    libxrender1 \
+    libxtst6 \
+    libxkbcommon0 \
+    libxkbcommon-x11-0 \
+    libxkbfile1 \
+    libdrm2 \
+    libice6 \
+    libsm6 \
+    libxshmfence1 \
+    libwayland-client0 \
+    libwayland-cursor0 \
+    libwayland-egl1 \
+    libbsd0 \
+    libstdc++6 \
+    libexpat1 \
+    && ln -s /usr/lib/jvm/java-17-openjdk-* /opt/jdk \
+    && useradd -m -s /bin/sh inkshine-ssh \
+    && mkdir -p /run/sshd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node22 /usr/local/bin/node /usr/local/bin/node
+
+ENV JAVA_HOME=/opt/jdk
+ENV ANDROID_HOME=/opt/android-sdk
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV PATH="/opt/android-sdk/emulator:/opt/android-sdk/platform-tools:/opt/android-sdk/cmdline-tools/latest/bin:/opt/jdk/bin:${PATH}"
+
+RUN curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip \
+    && mkdir -p /opt/android-sdk/cmdline-tools /tmp/cmdline-unpack \
+    && unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-unpack \
+    && mv /tmp/cmdline-unpack/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unpack
+
+RUN bash -c 'yes | sdkmanager --sdk_root=/opt/android-sdk --licenses >/dev/null || true' \
+    && sdkmanager --sdk_root=/opt/android-sdk \
+      "platform-tools" \
+      "emulator" \
+      "platforms;android-35" \
+      "system-images;android-35;default;x86_64" \
+    && emulator -version \
+    && chmod -R a+rX /opt/jdk /opt/android-sdk
+
+WORKDIR /workspace

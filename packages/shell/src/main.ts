@@ -1,0 +1,1358 @@
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  type AppError,
+  type ContentHash,
+  type EditorSettings,
+  type HostConnectionMode,
+  type HostConnectionState,
+  type HostConnectionStatus,
+  type HotExitWindow,
+  type Result,
+  type ReviewComment,
+  type SshConnectRequest,
+  type SshHostProfile,
+  err,
+  ok,
+} from "@inkshine/contracts";
+import { LocalGitDiffAdapter } from "@inkshine/git-diff";
+import { CentralReviewStore } from "@inkshine/review-store";
+import {
+  CentralSettingsStore,
+  LinkIndex,
+  WorkspaceWatcher,
+  canonicalizePath,
+  confinePath,
+  createFileExclusive,
+  listAllWorkspaceFiles,
+  listWorkspaceTree,
+  loadActiveThemePalette,
+  movePathToCentralTrash,
+  readFileSnapshot,
+  renameConfinedPath,
+  resolveAppDirectories,
+  searchInWorkspace,
+  statWorkspaceFile,
+  watchOmarchyTheme,
+  writeFileAtomic,
+} from "@inkshine/workspace-fs";
+import { DesktopSshController } from "./desktop-ssh-controller.ts";
+import { DesktopSshStore } from "./desktop-ssh-store.ts";
+import type { ElectronBrowserWindow, ElectronModule } from "./electron-types.ts";
+import { HttpHostClient, normalizeRemoteHttpUrl } from "./http-host-client.ts";
+import { type CliOpenMessage, getControlSocketPath, startControlServer } from "./ipc-socket.ts";
+import { parseElectronLaunchArgs } from "./launch-args.ts";
+import {
+  resolveBundledHostScriptPath,
+  resolveRemoteHostShimPath,
+  syncRemoteHostShim,
+} from "./remote-host-shim.ts";
+import { selectWindowsToRestore } from "./restore-policy.ts";
+
+// Loaded via runtime require so Electron's built-in module resolves cleanly
+const electron = require("electron") as ElectronModule;
+const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = electron;
+
+const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+async function openSafeExternalUrl(rawUrl: string): Promise<void> {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!SAFE_EXTERNAL_PROTOCOLS.has(parsed.protocol)) return;
+    await shell?.openExternal(parsed.toString());
+  } catch {
+    // Ignore malformed URLs
+  }
+}
+
+app.setName("inkshine");
+app.commandLine.appendSwitch("ozone-platform-hint", "auto");
+app.commandLine.appendSwitch("enable-features", "WaylandWindowDecorations");
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "inkshine-asset",
+    privileges: { standard: true, secure: true, supportFetchAPI: true },
+  },
+]);
+
+interface ManagedWindow {
+  // Mutable: "open folder here" or remote connect re-roots an existing window
+  windowKey: string;
+  workspaceRoot: string | null;
+  readonly browserWindow: ElectronBrowserWindow;
+  readonly watcher: WorkspaceWatcher;
+  initialFiles: string[];
+  remoteClient: HttpHostClient | null;
+  connectionMode: HostConnectionMode;
+  connectionStatus: HostConnectionStatus;
+  connectionDetail?: string;
+  sshTarget?: string;
+  remoteUrl?: string;
+  sshProfileId?: string;
+  // Set by the close handshake: the renderer has saved its tabs and session
+  onFlushed?: () => void;
+}
+
+const dirs = resolveAppDirectories();
+let quitting = false;
+const settingsStore = new CentralSettingsStore(dirs);
+const sshStore = new DesktopSshStore(dirs);
+const sshController = new DesktopSshController(sshStore);
+const gitDiffAdapter = new LocalGitDiffAdapter();
+const reviewStore = new CentralReviewStore(dirs);
+const linkIndex = new LinkIndex();
+const windowsByWebContents = new Map<number, ManagedWindow>();
+const windowsByWorkspace = new Map<string, ManagedWindow>();
+let currentSettingsCache: EditorSettings | null = null;
+let stopThemeWatch: (() => void) | null = null;
+
+function buildWindowConnectionState(managed?: ManagedWindow): HostConnectionState {
+  const mode = managed?.connectionMode ?? "local";
+  return {
+    mode,
+    status: managed?.connectionStatus ?? "connected",
+    ...(mode === "remote" && managed?.remoteUrl ? { serverUrl: managed.remoteUrl } : {}),
+    ...(managed?.connectionDetail ? { detail: managed.connectionDetail } : {}),
+    ...(mode === "ssh" && managed?.sshTarget ? { sshTarget: managed.sshTarget } : {}),
+  };
+}
+
+function emitWindowConnectionState(managed: ManagedWindow): void {
+  if (!managed.browserWindow.isDestroyed()) {
+    managed.browserWindow.webContents.send(
+      "connection:state-changed",
+      buildWindowConnectionState(managed),
+    );
+  }
+}
+
+function syncDesktopRemoteHostShim(enabled: boolean): void {
+  try {
+    syncRemoteHostShim({
+      enabled,
+      dirs,
+      bundledHostScriptPath: resolveBundledHostScriptPath(__dirname),
+      execPath: process.execPath,
+      platform: process.platform,
+      homeDir: os.homedir(),
+      env: process.env,
+    });
+  } catch {
+    // Non-fatal if bundled host script is absent or shim directory is read-only.
+  }
+}
+
+function remotePathBasename(p: string): string {
+  return (
+    p
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .pop() || p
+  );
+}
+
+function windowKeyFor(workspaceRoot: string | null, fallbackFile?: string): string {
+  if (workspaceRoot) {
+    return `ws-${crypto.createHash("sha256").update(path.resolve(workspaceRoot)).digest("hex").slice(0, 12)}`;
+  }
+  if (fallbackFile) {
+    return `file-${crypto.createHash("sha256").update(path.resolve(fallbackFile)).digest("hex").slice(0, 12)}`;
+  }
+  return "empty-default";
+}
+
+function isDirectory(p: string): Promise<boolean> {
+  return fs.promises.stat(p).then(
+    (s) => s.isDirectory(),
+    () => false,
+  );
+}
+
+function classifyTargets(
+  targets: readonly string[],
+  cwd: string,
+): {
+  folders: string[];
+  files: string[];
+} {
+  const folders: string[] = [];
+  const files: string[] = [];
+  for (const raw of targets) {
+    if (!raw || raw.startsWith("--")) continue;
+    const abs = canonicalizePath(path.isAbsolute(raw) ? raw : path.resolve(cwd, raw));
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isDirectory()) folders.push(abs);
+      else files.push(abs);
+    } catch {
+      // Non-existent file passed on CLI -> treat as file to open/create
+      files.push(abs);
+    }
+  }
+  return { folders, files };
+}
+
+function findWindowOwningFile(filePath: string): ManagedWindow | null {
+  const resolved = canonicalizePath(filePath);
+  let best: ManagedWindow | null = null;
+  let bestLen = -1;
+  for (const [wsRoot, win] of windowsByWorkspace.entries()) {
+    const prefix = wsRoot.endsWith(path.sep) ? wsRoot : `${wsRoot}${path.sep}`;
+    if (
+      resolved.startsWith(prefix) &&
+      wsRoot.length > bestLen &&
+      !win.browserWindow.isDestroyed()
+    ) {
+      best = win;
+      bestLen = wsRoot.length;
+    }
+  }
+  return best;
+}
+
+function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]): ManagedWindow {
+  const normalizedRoot = workspaceRoot ? canonicalizePath(workspaceRoot) : null;
+  const normalizedInitialFiles = initialFiles.map((f) => canonicalizePath(f));
+  if (normalizedRoot) {
+    void settingsStore.rememberWorkspace(normalizedRoot);
+    const existing = windowsByWorkspace.get(normalizedRoot);
+    if (existing && !existing.browserWindow.isDestroyed()) {
+      existing.browserWindow.show();
+      existing.browserWindow.focus();
+      if (normalizedInitialFiles.length > 0) {
+        existing.browserWindow.webContents.send("window:open-paths", normalizedInitialFiles);
+      }
+      return existing;
+    }
+  }
+
+  const key = windowKeyFor(normalizedRoot, normalizedInitialFiles[0]);
+  const uiDistHtml = path.resolve(__dirname, "..", "..", "ui", "dist", "index.html");
+  const preloadPath = path.resolve(__dirname, "preload.cjs");
+  const iconPath = path.resolve(__dirname, "..", "assets", "inkshine.png");
+  const devUrl = app.isPackaged ? undefined : process.env.INKSHINE_DEV_URL;
+
+  const bw = new BrowserWindow({
+    width: 1200,
+    height: 820,
+    minWidth: 640,
+    minHeight: 420,
+    frame: false,
+    title: normalizedRoot ? `Inkshine — ${path.basename(normalizedRoot)}` : "Inkshine",
+    backgroundColor: "#181a1f",
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  bw.webContents.setWindowOpenHandler?.(({ url }) => {
+    void openSafeExternalUrl(url);
+    return { action: "deny" };
+  });
+
+  const allowedAppHref = pathToFileURL(uiDistHtml).href;
+  const allowedDevOrigin = (() => {
+    if (!devUrl) return null;
+    try {
+      return new URL(devUrl).origin;
+    } catch {
+      return null;
+    }
+  })();
+  bw.webContents.on?.("will-navigate", (event, rawUrl) => {
+    const ev = event as { preventDefault?: () => void } | undefined;
+    const targetUrl = String(rawUrl ?? "");
+    const allowed = allowedDevOrigin
+      ? (() => {
+          try {
+            return new URL(targetUrl).origin === allowedDevOrigin;
+          } catch {
+            return false;
+          }
+        })()
+      : targetUrl === allowedAppHref ||
+        targetUrl.startsWith(`${allowedAppHref}#`) ||
+        targetUrl.startsWith(`${allowedAppHref}?`);
+    if (!allowed) {
+      ev?.preventDefault?.();
+      void openSafeExternalUrl(targetUrl);
+    }
+  });
+
+  const watcher = new WorkspaceWatcher();
+  if (normalizedRoot) {
+    watcher.watchRoot(normalizedRoot);
+  }
+  watcher.onEvent((ev) => {
+    if (!managed.remoteClient && !bw.isDestroyed()) {
+      bw.webContents.send("workspace:external-event", ev);
+    }
+  });
+
+  const managed: ManagedWindow = {
+    windowKey: key,
+    workspaceRoot: normalizedRoot,
+    browserWindow: bw,
+    watcher,
+    initialFiles: normalizedInitialFiles,
+    remoteClient: null,
+    connectionMode: "local",
+    connectionStatus: "connected",
+  };
+
+  const webContentsId = bw.webContents.id;
+  windowsByWebContents.set(webContentsId, managed);
+  if (normalizedRoot) {
+    windowsByWorkspace.set(normalizedRoot, managed);
+  }
+
+  // Let the renderer save dirty tabs and its session before the window goes away.
+  let flushed = false;
+  bw.on("close", (event) => {
+    if (flushed) return;
+    (event as { preventDefault(): void }).preventDefault();
+    if (managed.onFlushed) return; // flush already in progress
+    const finish = () => {
+      if (flushed) return;
+      flushed = true;
+      if (!bw.isDestroyed()) bw.close();
+      // A prevented close cancels app.quit(), so resume it
+      if (quitting) app.quit();
+    };
+    managed.onFlushed = finish;
+    setTimeout(finish, 3000); // a hung renderer must not block closing
+    bw.webContents.send("window:flush");
+  });
+
+  bw.on("closed", () => {
+    watcher.close();
+    managed.remoteClient?.close();
+    managed.remoteClient = null;
+    windowsByWebContents.delete(webContentsId);
+    // Closing the last window (or quitting) is not "closed": a bare launch should bring it back
+    if (!quitting && windowsByWebContents.size > 0 && managed.connectionMode === "local") {
+      void settingsStore.markWindowClosed(managed.windowKey);
+    }
+    if (
+      managed.connectionMode === "local" &&
+      managed.workspaceRoot &&
+      windowsByWorkspace.get(managed.workspaceRoot) === managed
+    ) {
+      windowsByWorkspace.delete(managed.workspaceRoot);
+    }
+  });
+
+  if (devUrl) {
+    void bw.loadURL(devUrl);
+  } else {
+    void bw.loadFile(uiDistHtml);
+  }
+
+  return managed;
+}
+
+function handleOpenRequest(msg: CliOpenMessage): void {
+  const { folders, files } = classifyTargets(msg.targets, msg.cwd);
+
+  if (folders.length === 0 && files.length === 0) {
+    const anyOpen = [...windowsByWebContents.values()][0];
+    if (anyOpen && !anyOpen.browserWindow.isDestroyed()) {
+      anyOpen.browserWindow.show();
+      anyOpen.browserWindow.focus();
+    } else {
+      createEditorWindow(null, []);
+    }
+    return;
+  }
+
+  for (const folder of folders) {
+    createEditorWindow(folder, []);
+  }
+
+  const orphanFiles: string[] = [];
+  for (const file of files) {
+    const owner = findWindowOwningFile(file);
+    if (owner) {
+      owner.browserWindow.show();
+      owner.browserWindow.focus();
+      owner.browserWindow.webContents.send("window:open-paths", [file]);
+    } else {
+      orphanFiles.push(file);
+    }
+  }
+
+  if (orphanFiles.length > 0) {
+    const firstDir = orphanFiles[0] ? path.dirname(orphanFiles[0]) : null;
+    createEditorWindow(firstDir, orphanFiles);
+  }
+}
+
+const MAX_ASSET_BYTES = 32 * 1024 * 1024;
+
+function registerAssetProtocol(): void {
+  protocol.handle("inkshine-asset", async (request) => {
+    try {
+      const url = new URL(request.url);
+      const docPath = url.searchParams.get("doc");
+      const relAsset = url.searchParams.get("asset");
+      const winParam = url.searchParams.get("win");
+      if (!docPath || !relAsset) {
+        return new Response("Missing asset parameters", { status: 400 });
+      }
+      const winId = winParam ? Number.parseInt(winParam, 10) : Number.NaN;
+      const managed = Number.isFinite(winId) ? windowsByWebContents.get(winId) : undefined;
+      if (!managed) {
+        return new Response("Forbidden asset context", { status: 403 });
+      }
+      if (managed.remoteClient) {
+        return await managed.remoteClient.fetchAsset(docPath, relAsset);
+      }
+
+      let resolvedDocPath = path.resolve(docPath);
+      if (managed.workspaceRoot) {
+        const docCheck = await confinePath(managed.workspaceRoot, docPath, { disallowRoot: true });
+        if (!docCheck.ok) {
+          return new Response("Forbidden document path", { status: 403 });
+        }
+        resolvedDocPath = docCheck.value;
+      }
+
+      const docDir = path.dirname(resolvedDocPath);
+      const confined = await confinePath(docDir, relAsset, { disallowRoot: true });
+      if (!confined.ok) {
+        return new Response("Forbidden asset path", { status: 403 });
+      }
+      if (managed.workspaceRoot) {
+        const wsAsset = await confinePath(managed.workspaceRoot, confined.value, {
+          disallowRoot: true,
+        });
+        if (!wsAsset.ok) {
+          return new Response("Forbidden asset path", { status: 403 });
+        }
+      }
+
+      const stat = await fs.promises.stat(confined.value);
+      if (!stat.isFile()) {
+        return new Response("Not found", { status: 404 });
+      }
+      if (stat.size > MAX_ASSET_BYTES) {
+        return new Response("Asset too large", { status: 413 });
+      }
+      const ext = path.extname(confined.value).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".avif": "image/avif",
+        ".bmp": "image/bmp",
+        ".ico": "image/x-icon",
+      };
+      const headers = {
+        "content-type": mimeMap[ext] ?? "application/octet-stream",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+      };
+      const data = await fs.promises.readFile(confined.value);
+      return new Response(data, { headers });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
+}
+
+function registerIpcHandlers(): void {
+  const getManaged = (senderId: number): ManagedWindow | undefined =>
+    windowsByWebContents.get(senderId);
+
+  const confineLocalRoot = async (
+    managed: ManagedWindow | undefined,
+    rawRoot: unknown,
+  ): Promise<Result<string, AppError>> => {
+    const target = String(rawRoot ?? "");
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: target, root: "(unknown window)" });
+    }
+    if (managed.workspaceRoot) {
+      return confinePath(managed.workspaceRoot, target);
+    }
+    return ok(path.resolve(target));
+  };
+
+  // Read synchronously by preload on every (re)load, so a reload after an in-place switch sees the new folder
+  ipcMain.on("window:get-context", (ev) => {
+    const managed = getManaged(ev.sender.id);
+    ev.returnValue = {
+      windowId: ev.sender.id,
+      windowKey: managed?.windowKey ?? "empty-default",
+      workspaceRoot: managed?.remoteClient?.getWorkspaceRoot() ?? managed?.workspaceRoot ?? null,
+      initialFiles: managed?.initialFiles ?? [],
+    };
+  });
+
+  ipcMain.on("window:flushed", (ev) => getManaged(ev.sender.id)?.onFlushed?.());
+
+  ipcMain.handle("workspace:get-root", (ev) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.getRoot");
+    }
+    return managed?.workspaceRoot ?? null;
+  });
+
+  ipcMain.handle("workspace:list-tree", async (ev, rootPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.listTree", { rootPath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return listWorkspaceTree(confined.value);
+  });
+
+  ipcMain.handle("workspace:list-all-files", async (ev, rootPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.listAllFiles", { rootPath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return listAllWorkspaceFiles(confined.value);
+  });
+
+  ipcMain.handle("workspace:read-file", (ev, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.readFile", { filePath });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
+    }
+    return readFileSnapshot(String(filePath), managed.workspaceRoot);
+  });
+
+  ipcMain.handle("workspace:stat-file", (ev, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.statFile", { filePath });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
+    }
+    return statWorkspaceFile(String(filePath), managed.workspaceRoot);
+  });
+
+  ipcMain.handle("workspace:write-file", (ev, filePath, content, expectedHash) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.writeFile", {
+        filePath,
+        content,
+        expectedHash,
+      });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
+    }
+    return writeFileAtomic(
+      String(filePath),
+      String(content),
+      (expectedHash as ContentHash | null) ?? null,
+      {
+        rootDir: managed.workspaceRoot,
+        onOwnWrite: (abs) => managed.watcher.markOwnWrite(abs),
+      },
+    );
+  });
+
+  ipcMain.handle("workspace:create-file", (ev, filePath, initialContent) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.createFile", { filePath, initialContent });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
+    }
+    return createFileExclusive(
+      String(filePath),
+      typeof initialContent === "string" ? initialContent : "",
+      managed.workspaceRoot,
+    );
+  });
+
+  ipcMain.handle("workspace:rename-path", (ev, oldPath, newPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.renamePath", { oldPath, newPath });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(oldPath), root: "(unknown window)" });
+    }
+    return renameConfinedPath(String(oldPath), String(newPath), managed.workspaceRoot);
+  });
+
+  ipcMain.handle("workspace:trash-path", (ev, targetPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.trashPath", { targetPath });
+    }
+    if (!managed) {
+      return err({ _tag: "PathEscapeError", path: String(targetPath), root: "(unknown window)" });
+    }
+    const trashDir = path.join(dirs.data, "trash");
+    return movePathToCentralTrash(String(targetPath), trashDir, managed.workspaceRoot);
+  });
+
+  ipcMain.handle("workspace:search", async (ev, rootPath, query, options) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.search", { rootPath, query, options });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return searchInWorkspace(
+      confined.value,
+      String(query),
+      (options as { caseSensitive?: boolean; maxResults?: number }) ?? {},
+    );
+  });
+
+  ipcMain.handle("workspace:list-backlinks", async (ev, rootPath, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.listBacklinks", { rootPath, filePath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return linkIndex.backlinks(confined.value, String(filePath));
+  });
+
+  ipcMain.handle("workspace:list-subdirectories", (ev, dirPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspace.listSubdirectories", { dirPath });
+    }
+    return err({
+      _tag: "UnsupportedError",
+      message: "Local folder browsing uses the native OS folder dialog.",
+    });
+  });
+
+  ipcMain.handle("settings:load", async () => {
+    const res = await settingsStore.loadSettings();
+    if (res.ok) currentSettingsCache = res.value;
+    return res;
+  });
+
+  ipcMain.handle("settings:save", async (_ev, next) => {
+    const res = await settingsStore.saveSettings(next as EditorSettings);
+    if (res.ok) {
+      currentSettingsCache = res.value;
+      syncDesktopRemoteHostShim(Boolean(res.value.remoteHostEnabled));
+    }
+    return res;
+  });
+
+  ipcMain.handle("settings:load-window-session", (_ev, windowKey) =>
+    settingsStore.loadWindowSession(String(windowKey)),
+  );
+
+  ipcMain.handle("settings:save-window-session", (_ev, session) =>
+    settingsStore.saveWindowSession(session as HotExitWindow),
+  );
+
+  ipcMain.handle("theme:get-active", async () => {
+    if (!currentSettingsCache) {
+      const loaded = await settingsStore.loadSettings();
+      if (loaded.ok) currentSettingsCache = loaded.value;
+    }
+    return loadActiveThemePalette(currentSettingsCache?.theme ?? "omarchy");
+  });
+
+  ipcMain.handle("window:minimize", (ev) => {
+    getManaged(ev.sender.id)?.browserWindow.minimize();
+  });
+
+  ipcMain.handle("window:toggle-maximize", (ev) => {
+    const win = getManaged(ev.sender.id)?.browserWindow;
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+
+  ipcMain.handle("window:close", (ev) => {
+    getManaged(ev.sender.id)?.browserWindow.close();
+  });
+
+  ipcMain.handle("window:open-folder-dialog", async (ev) => {
+    const win = getManaged(ev.sender.id)?.browserWindow;
+    const res = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle("workspaces:list", async (ev) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspaces.list", {});
+    }
+    const res = await settingsStore.loadKnownWorkspaces();
+    if (!res.ok) return res;
+    return ok(
+      await Promise.all(res.value.map(async (w) => ({ ...w, exists: await isDirectory(w.path) }))),
+    );
+  });
+
+  ipcMain.handle("workspaces:forget", (ev, folderPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("workspaces.forget", { folderPath });
+    }
+    return settingsStore.forgetWorkspace(String(folderPath));
+  });
+
+  ipcMain.handle("workspaces:open", async (ev, folderPath, newWindow) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      const opened = await managed.remoteClient.invokeRpc<{
+        ok: boolean;
+        value?: { windowKey: string; workspaceRoot: string };
+        error?: unknown;
+      }>("workspaces.open", { folderPath: String(folderPath) });
+      if (opened?.ok && opened.value) {
+        managed.workspaceRoot = opened.value.workspaceRoot;
+        managed.windowKey = `remote-${opened.value.windowKey}`;
+        managed.initialFiles = [];
+        managed.browserWindow.setTitle(
+          `Inkshine — ${remotePathBasename(opened.value.workspaceRoot)} (${managed.connectionMode.toUpperCase()})`,
+        );
+      }
+      return opened;
+    }
+
+    const root = canonicalizePath(String(folderPath));
+    if (!(await isDirectory(root))) return err({ _tag: "NotFoundError", path: root });
+    // New window, or a folder already open somewhere (this window included): createEditorWindow focuses it
+    if (newWindow || !managed || windowsByWorkspace.has(root)) {
+      createEditorWindow(root, []);
+      return ok(null);
+    }
+    if (managed.workspaceRoot && windowsByWorkspace.get(managed.workspaceRoot) === managed) {
+      windowsByWorkspace.delete(managed.workspaceRoot);
+    }
+    managed.watcher.close();
+    managed.watcher.watchRoot(root);
+    managed.workspaceRoot = root;
+    managed.windowKey = windowKeyFor(root);
+    managed.initialFiles = [];
+    windowsByWorkspace.set(root, managed);
+    managed.browserWindow.setTitle(`Inkshine — ${path.basename(root)}`);
+    await settingsStore.rememberWorkspace(root);
+    return ok({ windowKey: managed.windowKey, workspaceRoot: root });
+  });
+
+  ipcMain.handle("window:open-file-dialog", async (ev) => {
+    const win = getManaged(ev.sender.id)?.browserWindow;
+    const res = await dialog.showOpenDialog(win, { properties: ["openFile"] });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle("window:open-external-url", (_ev, rawUrl) => openSafeExternalUrl(String(rawUrl)));
+
+  ipcMain.handle("git:is-repo", async (ev, rootPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("git.isRepo", { rootPath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return false;
+    return gitDiffAdapter.isGitRepo(confined.value);
+  });
+
+  ipcMain.handle("git:working-tree-stats", async (ev, rootPath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("git.workingTreeStats", { rootPath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return gitDiffAdapter.getWorkingTreeStats(confined.value);
+  });
+
+  ipcMain.handle("git:file-diff-pair", async (ev, rootPath, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("git.fileDiffPair", { rootPath, filePath });
+    }
+    const confined = await confineLocalRoot(managed, rootPath);
+    if (!confined.ok) return confined;
+    return gitDiffAdapter.getFileDiffPair(confined.value, String(filePath));
+  });
+
+  ipcMain.handle("review:list", async (ev, projectRoot) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.list", { projectRoot });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.listComments(confined.value);
+  });
+
+  ipcMain.handle("review:add", async (ev, projectRoot, input) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.add", { projectRoot, input });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.addComment(
+      confined.value,
+      input as Omit<
+        ReviewComment,
+        | "id"
+        | "schemaVersion"
+        | "projectRoot"
+        | "excerptHash"
+        | "status"
+        | "createdAt"
+        | "updatedAt"
+      >,
+    );
+  });
+
+  ipcMain.handle("review:set-status", async (ev, projectRoot, commentId, status) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.setStatus", {
+        projectRoot,
+        commentId,
+        status,
+      });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.setStatus(
+      confined.value,
+      String(commentId),
+      status === "resolved" ? "resolved" : "open",
+    );
+  });
+
+  ipcMain.handle("review:delete", async (ev, projectRoot, commentId) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.delete", { projectRoot, commentId });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.deleteComment(confined.value, String(commentId));
+  });
+
+  ipcMain.handle("review:export-prompt", async (ev, projectRoot, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.exportPrompt", { projectRoot, filePath });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.exportPrompt(
+      confined.value,
+      typeof filePath === "string" ? filePath : undefined,
+    );
+  });
+
+  ipcMain.handle("review:export-file", async (ev, projectRoot, filePath) => {
+    const managed = getManaged(ev.sender.id);
+    if (managed?.remoteClient) {
+      return managed.remoteClient.invokeRpc("review.exportFile", { projectRoot, filePath });
+    }
+    const confined = await confineLocalRoot(managed, projectRoot);
+    if (!confined.ok) return confined;
+    return reviewStore.exportReviewFile(
+      confined.value,
+      typeof filePath === "string" ? filePath : undefined,
+    );
+  });
+
+  ipcMain.handle("connection:get-state", (ev) =>
+    buildWindowConnectionState(getManaged(ev.sender.id)),
+  );
+
+  ipcMain.handle("connection:get-shim-path", () =>
+    resolveRemoteHostShimPath({
+      platform: process.platform,
+      homeDir: os.homedir(),
+      dirs,
+      env: process.env,
+    }),
+  );
+
+  ipcMain.handle("connection:use-local", (ev) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return ok(buildWindowConnectionState(undefined));
+    const wasRemote = managed.remoteClient !== null || managed.connectionMode !== "local";
+    managed.remoteClient?.close();
+    managed.remoteClient = null;
+    managed.connectionMode = "local";
+    managed.connectionStatus = "connected";
+    managed.connectionDetail = undefined;
+    managed.sshTarget = undefined;
+    managed.remoteUrl = undefined;
+    if (wasRemote) {
+      managed.workspaceRoot = null;
+      managed.windowKey = windowKeyFor(null);
+      managed.browserWindow.setTitle("Inkshine");
+    }
+    const state = buildWindowConnectionState(managed);
+    emitWindowConnectionState(managed);
+    return ok(state);
+  });
+
+  ipcMain.handle("connection:connect-remote", async (ev, rawUrl, rawToken) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return err({ _tag: "ValidationError", message: "Window not found" });
+    const normalized = normalizeRemoteHttpUrl(String(rawUrl ?? ""));
+    if (!normalized) {
+      return err({
+        _tag: "ValidationError",
+        message: "Invalid host URL (expected http:// or https://)",
+      });
+    }
+    const token = String(rawToken ?? "").trim();
+    if (!token) {
+      return err({ _tag: "ValidationError", message: "Bearer token is required" });
+    }
+
+    managed.remoteClient?.close();
+    managed.remoteClient = null;
+    managed.connectionMode = "remote";
+    managed.connectionStatus = "connecting";
+    managed.connectionDetail = undefined;
+    managed.remoteUrl = normalized;
+    emitWindowConnectionState(managed);
+
+    const candidate = new HttpHostClient({
+      url: normalized,
+      token,
+      onExternalEvent: (event) => {
+        if (!managed.browserWindow.isDestroyed() && managed.remoteClient === candidate) {
+          managed.browserWindow.webContents.send("workspace:external-event", event);
+        }
+      },
+      onConnectionLost: (reason) => {
+        if (managed.remoteClient !== candidate) return;
+        managed.connectionStatus = "error";
+        managed.connectionDetail = reason;
+        emitWindowConnectionState(managed);
+      },
+    });
+
+    const probe = await candidate.invokeRpc<Record<string, unknown> | null>(
+      "context.getInitial",
+      {},
+    );
+    if (
+      probe &&
+      typeof probe === "object" &&
+      !((probe as { ok?: boolean }).ok === false && "error" in probe)
+    ) {
+      if (managed.workspaceRoot && windowsByWorkspace.get(managed.workspaceRoot) === managed) {
+        windowsByWorkspace.delete(managed.workspaceRoot);
+      }
+      managed.watcher.close();
+      managed.remoteClient = candidate;
+      managed.workspaceRoot = candidate.getWorkspaceRoot();
+      managed.windowKey = `remote-${windowKeyFor(managed.workspaceRoot)}`;
+      candidate.startEventStream();
+      managed.connectionStatus = "connected";
+      managed.connectionDetail = undefined;
+      managed.browserWindow.setTitle(
+        managed.workspaceRoot
+          ? `Inkshine — ${remotePathBasename(managed.workspaceRoot)} (Remote)`
+          : "Inkshine (Remote)",
+      );
+      const state = buildWindowConnectionState(managed);
+      emitWindowConnectionState(managed);
+      return ok(state);
+    }
+
+    candidate.close();
+    const errCause = (probe as { error?: { cause?: string; _tag?: string } })?.error;
+    const errMsg = errCause?.cause || errCause?._tag || "Could not reach remote host";
+    managed.connectionStatus = "error";
+    managed.connectionDetail = errMsg;
+    emitWindowConnectionState(managed);
+    return err({ _tag: "IoError", path: normalized, cause: errMsg });
+  });
+
+  ipcMain.handle("connection:list-ssh-profiles", () => ok(sshStore.listProfiles()));
+
+  ipcMain.handle("connection:save-ssh-profile", (_ev, profile) => {
+    const p = profile as Omit<SshHostProfile, "id"> & { id?: string };
+    if (!p?.host?.trim()) {
+      return err({ _tag: "ValidationError", message: "SSH host is required" });
+    }
+    return ok(sshStore.saveProfile(p));
+  });
+
+  ipcMain.handle("connection:delete-ssh-profile", (_ev, profileId) => {
+    sshStore.deleteProfile(String(profileId ?? ""));
+    return ok(undefined);
+  });
+
+  ipcMain.handle("connection:list-ssh-keys", () => ok(sshStore.listKeys()));
+
+  ipcMain.handle("connection:import-ssh-key", async (ev) => {
+    const win = getManaged(ev.sender.id)?.browserWindow;
+    const defaultSshDir = path.join(os.homedir(), ".ssh");
+    const res = await dialog.showOpenDialog(win, {
+      ...(fs.existsSync(defaultSshDir) ? { defaultPath: defaultSshDir } : {}),
+      properties: ["openFile", "showHiddenFiles"],
+    });
+    if (res.canceled || !res.filePaths[0]) return ok(null);
+    try {
+      return ok(sshStore.importKeyFromPath(res.filePaths[0]));
+    } catch (cause) {
+      return err({
+        _tag: "ValidationError",
+        message: cause instanceof Error ? cause.message : String(cause),
+      });
+    }
+  });
+
+  ipcMain.handle("connection:delete-ssh-key", (_ev, keyId) => {
+    sshStore.deleteKey(String(keyId ?? ""));
+    return ok(undefined);
+  });
+
+  ipcMain.handle("connection:import-ssh-config", async (ev) => {
+    const win = getManaged(ev.sender.id)?.browserWindow;
+    const defaultConfig = path.join(os.homedir(), ".ssh", "config");
+    const defaultSshDir = path.join(os.homedir(), ".ssh");
+    const res = await dialog.showOpenDialog(win, {
+      ...(fs.existsSync(defaultConfig)
+        ? { defaultPath: defaultConfig }
+        : fs.existsSync(defaultSshDir)
+          ? { defaultPath: defaultSshDir }
+          : {}),
+      properties: ["openFile", "showHiddenFiles"],
+    });
+    if (res.canceled || !res.filePaths[0]) return ok(sshStore.listProfiles());
+    try {
+      return ok(sshStore.importSshConfigFile(res.filePaths[0]));
+    } catch (cause) {
+      return err({
+        _tag: "IoError",
+        path: res.filePaths[0],
+        cause: cause instanceof Error ? cause.message : String(cause),
+      });
+    }
+  });
+
+  ipcMain.handle("connection:forget-ssh-known-host", (_ev, host, port) => {
+    const cleanHost = String(host ?? "").trim();
+    const numPort = Number(port) || 22;
+    if (cleanHost) sshStore.forgetKnownHost(cleanHost, numPort);
+    return ok(undefined);
+  });
+
+  ipcMain.handle("connection:connect-ssh", async (ev, rawRequest) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return err({ _tag: "ValidationError", message: "Window not found" });
+    const req = (rawRequest ?? {}) as SshConnectRequest;
+    const existingProfile = req.profileId ? sshStore.findProfile(req.profileId) : null;
+    const mergedReq: SshConnectRequest = {
+      ...req,
+      host: req.host?.trim() || existingProfile?.host || "",
+      port: req.port ?? existingProfile?.port ?? 22,
+      username: req.username?.trim() || existingProfile?.username,
+      keyId: req.keyId ?? existingProfile?.keyId,
+      proxyJump: req.proxyJump?.trim() || existingProfile?.proxyJump,
+      workspace: req.workspace?.trim() || existingProfile?.workspace,
+      remotePlatform: req.remotePlatform ?? existingProfile?.remotePlatform ?? "auto",
+    };
+
+    const displayTarget = `${mergedReq.username ? `${mergedReq.username}@` : ""}${mergedReq.host}${mergedReq.port && mergedReq.port !== 22 && !mergedReq.host.includes(":") ? `:${mergedReq.port}` : ""}`;
+    managed.remoteClient?.close();
+    managed.remoteClient = null;
+    managed.connectionMode = "ssh";
+    managed.connectionStatus = "connecting";
+    managed.connectionDetail = `Connecting via SSH to ${displayTarget}…`;
+    managed.sshTarget = displayTarget;
+    emitWindowConnectionState(managed);
+
+    let outcomeClientRef: HttpHostClient | null = null;
+    const outcome = await sshController.openSshHostClient({
+      request: mergedReq,
+      onExternalEvent: (event) => {
+        if (
+          !managed.browserWindow.isDestroyed() &&
+          outcomeClientRef &&
+          managed.remoteClient === outcomeClientRef
+        ) {
+          managed.browserWindow.webContents.send("workspace:external-event", event);
+        }
+      },
+      onConnectionLost: (reason) => {
+        if (!outcomeClientRef || managed.remoteClient !== outcomeClientRef) return;
+        managed.remoteClient?.close();
+        managed.remoteClient = null;
+        managed.connectionStatus = "error";
+        managed.connectionDetail = reason;
+        emitWindowConnectionState(managed);
+      },
+    });
+    outcomeClientRef = outcome.client;
+
+    const resolvedTarget = outcome.effectiveHost
+      ? `${outcome.effectiveUsername ? `${outcome.effectiveUsername}@` : ""}${outcome.effectiveHost}${outcome.effectivePort !== 22 ? `:${outcome.effectivePort}` : ""}`
+      : displayTarget;
+
+    if (outcome.client) {
+      let savedProfileId = mergedReq.profileId;
+      if (mergedReq.saveProfile || existingProfile) {
+        const saved = sshStore.saveProfile({
+          ...(existingProfile?.id || mergedReq.profileId
+            ? { id: existingProfile?.id ?? mergedReq.profileId }
+            : {}),
+          name: mergedReq.name?.trim() || existingProfile?.name || outcome.effectiveHost,
+          host: outcome.effectiveHost,
+          port: outcome.effectivePort,
+          username: outcome.effectiveUsername,
+          keyId: mergedReq.keyId,
+          identityFileHint: existingProfile?.identityFileHint,
+          proxyJump: mergedReq.proxyJump,
+          workspace: mergedReq.workspace,
+          remotePlatform: mergedReq.remotePlatform ?? "auto",
+          lastConnectedAt: Date.now(),
+        });
+        savedProfileId = saved.id;
+      }
+
+      if (managed.workspaceRoot && windowsByWorkspace.get(managed.workspaceRoot) === managed) {
+        windowsByWorkspace.delete(managed.workspaceRoot);
+      }
+      managed.watcher.close();
+      managed.remoteClient = outcome.client;
+      managed.workspaceRoot = outcome.client.getWorkspaceRoot();
+      managed.windowKey = `ssh-${windowKeyFor(managed.workspaceRoot)}`;
+      managed.sshTarget = resolvedTarget;
+      managed.sshProfileId = savedProfileId;
+      managed.connectionStatus = "connected";
+      managed.connectionDetail = undefined;
+      managed.browserWindow.setTitle(
+        managed.workspaceRoot
+          ? `Inkshine — ${remotePathBasename(managed.workspaceRoot)} (SSH)`
+          : `Inkshine — ${resolvedTarget} (SSH)`,
+      );
+
+      const state = buildWindowConnectionState(managed);
+      emitWindowConnectionState(managed);
+      return ok({
+        state,
+        connected: true,
+        ...(savedProfileId ? { profileId: savedProfileId } : {}),
+      });
+    }
+
+    managed.sshTarget = resolvedTarget;
+    managed.connectionStatus =
+      outcome.hostKeyChallenge && !outcome.hostKeyChallenge.mismatch ? "disconnected" : "error";
+    managed.connectionDetail = outcome.errorMessage;
+    const state = buildWindowConnectionState(managed);
+    emitWindowConnectionState(managed);
+    return ok({
+      state,
+      connected: false,
+      ...(outcome.hostKeyChallenge ? { hostKeyChallenge: outcome.hostKeyChallenge } : {}),
+      ...(outcome.passphraseRequired ? { passphraseRequired: true } : {}),
+      ...(outcome.remoteHostDisabled ? { remoteHostDisabled: true } : {}),
+      ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+    });
+  });
+
+  ipcMain.handle("connection:disconnect-ssh", (ev) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return ok(buildWindowConnectionState(undefined));
+    managed.remoteClient?.close();
+    managed.remoteClient = null;
+    managed.connectionMode = "ssh";
+    managed.connectionStatus = "disconnected";
+    managed.connectionDetail = undefined;
+    managed.workspaceRoot = null;
+    managed.windowKey = windowKeyFor(null);
+    managed.browserWindow.setTitle("Inkshine");
+    const state = buildWindowConnectionState(managed);
+    emitWindowConnectionState(managed);
+    return ok(state);
+  });
+}
+
+let appReady = false;
+const pendingOpenFiles: string[] = [];
+
+app.on("open-file", (event, rawPath) => {
+  (event as { preventDefault?: () => void } | undefined)?.preventDefault?.();
+  const target = String(rawPath);
+  if (!target) return;
+  if (appReady) {
+    handleOpenRequest({ type: "open", cwd: process.cwd(), targets: [target] });
+  } else {
+    pendingOpenFiles.push(target);
+  }
+});
+
+let hasSingleInstanceLock = true;
+if (app.isPackaged && app.requestSingleInstanceLock) {
+  hasSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on("second-instance", (_ev, argv, workingDirectory) => {
+      const cwd =
+        typeof workingDirectory === "string" && workingDirectory ? workingDirectory : process.cwd();
+      const msg = parseElectronLaunchArgs(Array.isArray(argv) ? argv.map(String) : [], true, cwd);
+      handleOpenRequest(msg);
+    });
+  }
+}
+
+function configureApplicationMenu(): void {
+  // Remove Electron's default menu on Linux/Windows so Ctrl+W closes the active tab instead of the window.
+  // On macOS, keep a minimal menu without `role: "close"` so Cmd+W also closes the active tab.
+  if (process.platform !== "darwin") {
+    Menu?.setApplicationMenu(null);
+    return;
+  }
+  if (!Menu?.buildFromTemplate) return;
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: "Inkshine",
+        submenu: [
+          { role: "about" },
+          { type: "separator" },
+          { role: "services" },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "unhide" },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      },
+      {
+        label: "Edit",
+        submenu: [
+          { role: "undo" },
+          { role: "redo" },
+          { type: "separator" },
+          { role: "cut" },
+          { role: "copy" },
+          { role: "paste" },
+          { role: "selectAll" },
+        ],
+      },
+      {
+        label: "View",
+        submenu: [{ role: "togglefullscreen" }],
+      },
+      {
+        label: "Window",
+        submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "front" }],
+      },
+    ]),
+  );
+}
+
+if (hasSingleInstanceLock) {
+  void app.whenReady().then(async () => {
+    appReady = true;
+    configureApplicationMenu();
+    registerAssetProtocol();
+    registerIpcHandlers();
+
+    const initialSettings = await settingsStore.loadSettings();
+    if (initialSettings.ok) {
+      currentSettingsCache = initialSettings.value;
+      syncDesktopRemoteHostShim(Boolean(initialSettings.value.remoteHostEnabled));
+    }
+
+    const socketPath = getControlSocketPath();
+    let controlServer: import("node:net").Server | null = null;
+    try {
+      controlServer = await startControlServer(socketPath, handleOpenRequest);
+    } catch {
+      // Non-fatal if socket cannot bind in restricted environment
+    }
+
+    stopThemeWatch = watchOmarchyTheme((palette) => {
+      if ((currentSettingsCache?.theme ?? "omarchy") !== "omarchy") return;
+      for (const managed of windowsByWebContents.values()) {
+        if (!managed.browserWindow.isDestroyed()) {
+          managed.browserWindow.webContents.send("theme:palette-changed", palette);
+        }
+      }
+    });
+
+    const initialMsg = parseElectronLaunchArgs(
+      process.argv,
+      Boolean(app.isPackaged),
+      process.cwd(),
+    );
+    const combinedTargets =
+      pendingOpenFiles.length > 0
+        ? [...initialMsg.targets, ...pendingOpenFiles.splice(0)]
+        : initialMsg.targets;
+    if (combinedTargets.length > 0) {
+      handleOpenRequest({ type: "open", cwd: initialMsg.cwd, targets: combinedTargets });
+    } else {
+      // Reopen only the single most recent window the user did not close
+      const hotExit = await settingsStore.loadHotExitState();
+      const toRestore = hotExit.ok ? selectWindowsToRestore(hotExit.value) : [];
+      if (toRestore.length > 0) {
+        for (const win of toRestore) {
+          createEditorWindow(win.workspaceRoot, []);
+        }
+      } else {
+        createEditorWindow(null, []);
+      }
+    }
+
+    app.on("activate", () => {
+      if (windowsByWebContents.size === 0) {
+        createEditorWindow(null, []);
+      }
+    });
+
+    app.on("before-quit", () => {
+      quitting = true;
+    });
+
+    app.on("will-quit", () => {
+      stopThemeWatch?.();
+      controlServer?.close();
+      if (process.platform !== "win32" && fs.existsSync(socketPath)) {
+        try {
+          fs.unlinkSync(socketPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    });
+
+    app.on("window-all-closed", () => {
+      app.quit();
+    });
+  });
+}

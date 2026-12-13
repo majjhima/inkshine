@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build & bundle outputs
+dist/
+build/
+out/
+release/
+*.AppImage
+*.tsbuildinfo
+
+# Test & tool caches
+coverage/
+test-results/
+playwright-report/
+blob-report/
+.vite/
+.svelte-kit/
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+*.inktmp
+
+# Environment & local overrides
+.env
+.env.*
+*.local
+
+# OS & editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Android build outputs & local secrets
+android/.gradle/
+android/**/build/
+android/local.properties
+android/keystore.properties
+android/*.jks
+android/*.keystore
+android/app/src/main/assets/www/
+android/app/src/main/assets/host/

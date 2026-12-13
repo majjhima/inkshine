@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+allowBuilds:
+  "@biomejs/biome": true
+  cpu-features: false
+  esbuild: true
+  ssh2: false
+overrides:
+  katex: "^0.19.1"

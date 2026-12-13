@@ -1,0 +1,17 @@
+# Sample YAML configuration fixture
+name: inkshine-demo
+version: 1
+defaults: &shared_defaults
+  wrap: true
+  tab_size: 2
+
+profiles:
+  markdown:
+    <<: *shared_defaults
+    mode: wysiwyg
+    notes: |
+      Multiline YAML block scalar
+      preserving indentation and newlines.
+  code:
+    <<: *shared_defaults
+    line_numbers: true

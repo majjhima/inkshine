@@ -1,0 +1,75 @@
+# Features & Keyboard Shortcuts
+
+## Editing & Markdown Modes
+
+- **Three Markdown Modes (`Ctrl+Shift+M`):**
+  - **Live (`wysiwyg`):** Rendered headings, emphasis, lists, task checkboxes, `==highlights==`, links, wikilinks, fenced code blocks (with top-left language/copy chip), tables, frontmatter, images, Mermaid diagrams, and KaTeX math. Moving the cursor into a line or block reveals its raw Markdown losslessly.
+  - **Raw (`raw`):** Plain syntax-highlighted Markdown source with line numbers and code folding.
+  - **Read (`reading`):** Read-only rendered view without editing cursors; plain clicks follow wikilinks.
+- **Lossless Per-Row Tables:** Inactive rows render as aligned CSS Grid tables; moving into a row reveals only that row as raw Markdown so alignment (`:---:`) and whitespace are never corrupted.
+- **KaTeX Math:** Supports inline math (`$E = mc^2$`) and single- or multi-line display math (`$$ ... $$`) with currency-safe parsing (e.g. `$5 and $10` stays plain text) and click/cursor-to-edit reveal.
+- **Mermaid Diagrams & YAML Frontmatter:** Mermaid code fences render asynchronously to SVG with theme sync; YAML frontmatter folds into a clean summary chip.
+- **Code Languages:** Automatic highlighting, line numbers, folding, bracket matching, and auto-close brackets across JS, TS, JSX, TSX, Svelte, HTML, CSS, JSON, YAML, TOML, XML, Python, Rust, Go, C/C++, Java, SQL, Shell, Dockerfile, and more.
+- **Word Wrap Toggle (`Alt+Z` or topbar `WRAP` pill):** Toggle soft wrapping on/off; when disabled, long lines scroll horizontally with a horizontal scrollbar.
+- **Optional Vim Mode:** Toggle via topbar `VIM` pill or Command Palette (`@replit/codemirror-vim`).
+
+## Navigation, Files & Tabs
+
+- **Fast CLI Launching (`is` / `inkshine`):** Open folders (`is .`) or individual files (`is plan.md`) with single-instance handoff. Requested CLI files open immediately before background tree indexing finishes.
+- **Folder Tree (`Ctrl+Shift+E`):**
+  - Directories render collapsed by default with **Expand All (`⊞`)**, **Collapse All (`⊟`)**, **Refresh (`↻`)**, and **New File (`+`)** controls on the workspace header bar.
+  - Inline create (root or inside any folder), inline rename (`✎`), and safe central-trash delete (`×`).
+  - Automatic refresh and live-reload for both in-place and atomic rename-over-target external edits via a pruned, async filesystem watcher (ignores `.git`, `node_modules`, `.venv`, `dist`, `target`, caches, etc.), window-focus tab re-sync, and external deletion banners.
+  - Bounded breadth-first walk safely handles large directories (like `$HOME`) and skips unreadable subdirectories without aborting.
+- **Resizable Sidebar:** Drag the vertical divider between the sidebar and editor (160–520 px, persisted); double-click the divider to reset to default width (250 px).
+- **Tab Bar:** Scroll the mouse wheel over the tab bar to cycle active tabs like Chrome. When tabs overflow the bar width, a compact **`▾ N`** overflow dropdown appears on the right to jump to or close any open tab without a horizontal scrollbar.
+- **Image & SVG Viewer:** Clicking raster images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`) opens a read-only Image Viewer tab in Fit-to-Window mode with `−` / `+` / `100%` / `Fit` zoom controls, `Ctrl+Wheel` zoom, and dimension readout. Opening `.svg` files renders in Preview mode by default with a **`Preview | Raw`** toggle so you can edit the SVG XML source live. Non-image binary files are safely refused so they are never corrupted.
+- **Clickable Links:** `Ctrl+Click` / `Cmd+Click` (or `Ctrl+Enter`) on Markdown links (`[label](target)`) or bare `https://` URLs opens external URLs in your default browser and relative local file links directly in Inkshine. In Reading mode, plain click opens links immediately.
+- **Per-Tab Scroll Memory:** Each open tab remembers its own scroll position; newly opened tabs start at the top or scroll cleanly to their restored cursor instead of carrying over the previous tab's scroll offset.
+- **Workspace Selector (`Ctrl+Shift+O`):** Browse recent workspaces sorted by Last Visited or Name; click a row to open in the current window, or use `New window` / `Forget`.
+
+## Search, Wikilinks & Backlinks
+
+- **In-File Find & Replace (`Ctrl+F`):** Custom theme-matched panel with Next/Prev/All, Case (`Aa`), Regex (`.*`), Whole Word (`ab`), Replace, and an inline Clear (`×`) button.
+- **Folder-Wide Search (`Ctrl+Shift+F`):** Powered by `ripgrep` (`rg`) with a pure Node fallback, match previews, case-sensitivity toggle (`Aa`), jump-to-line, and an inline Clear (`×`) button.
+- **Wikilinks (`[[note]]` / `[[note|alias]]`):** `[[` autocomplete, resolved vs. missing styling, `Ctrl+Click` or `Ctrl+Enter` to open (or create a missing note; media links are never created as `.md` notes).
+- **Opt-In Backlinks:** Disabled by default for fast startup on large folders. Enable via Command Palette → **View: Enable Backlinks**.
+
+## Git Changes & AI Diff Review
+
+- **Working-Tree Changes (`Ctrl+Shift+G`):** Inspect modified, staged, deleted, renamed, and untracked files with `+N / -M` stats, Unified and Split diff views, inline line/range comments, and one-click AI review prompt export. See [diff-review-and-ai.md](diff-review-and-ai.md) for the complete workflow.
+
+## Remote Hosts & Mobile
+
+- **Built-in SSH & Remote Connections (`Ctrl+Shift+P` → Host: Remote Connections & SSH…):** Connect any desktop window or Android session to a remote machine running `inkshine-host` over built-in SSH (with TOFU `known_hosts`, key import, and `~/.ssh/config` `ProxyJump` support), HTTPS (Tailscale Serve), or manual SSH tunnels. Remote access is opt-in and confined to host-configured allowed folders. See [remote-hosts.md](remote-hosts.md).
+- **Android & Termux (`android/`):** Standalone mobile editing over Storage Access Framework (SAF) folders, on-device Termux loopback host (`git` + `rg` + live reload), collapsible overlay drawer, and soft-keyboard accessory toolbar. See [android.md](android.md).
+
+## Themes & Persistence
+
+- **Themes:** Automatically follows live [Omarchy](https://omarchy.org/) themes (`colors.toml`) on Linux, or switch to built-in **Dark** / **Light** via Command Palette.
+- **Autosave & Hot Exit:** Autosave is on by default (toggleable in the statusbar or Command Palette). Unsaved buffers, tab order, and cursor positions persist centrally in `~/.local/share/inkshine/hot-exit.json`.
+
+---
+
+## Keyboard Shortcuts
+
+All primary app shortcuts are designed to have **zero conflicts** with Vim, CodeMirror 6, and Electron. On macOS, use `Cmd` in place of `Ctrl` (for example `Cmd+S`, `Cmd+Shift+P`, and `Cmd+W`).
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+S` | Save active file |
+| `Ctrl+Shift+P` | Command Palette |
+| `Ctrl+P` | Quick Open file *(yields to Vim inside editor)* |
+| `Ctrl+Shift+B` | Toggle Sidebar |
+| `Ctrl+Shift+E` | Show Files in Sidebar |
+| `Ctrl+Shift+F` | Search in Folder |
+| `Ctrl+Shift+G` | Show Git Changes in Sidebar |
+| `Ctrl+Shift+O` | Switch / Open Workspace |
+| `Ctrl+Shift+M` | Cycle Markdown Mode (Live → Raw → Read) |
+| `Ctrl+Shift+N` | New File in Workspace *(also `Ctrl+N` outside Vim)* |
+| `Ctrl+Shift+W` | Close Active Tab *(also `Ctrl+W` outside Vim)* |
+| `Ctrl+F` | Find & Replace in Active File |
+| `Alt+Z` | Toggle Word Wrap |
+| `Alt+Left` / `Alt+Right` | Navigate Back / Forward across sections and files |
+| `Ctrl+Enter` / `Ctrl+Click` | Open Link / Section / Wikilink (plain click in Reading mode) |
+| `Alt+Enter` | Reveal Adjacent Folded Block (Frontmatter / Mermaid / Math / Image) |

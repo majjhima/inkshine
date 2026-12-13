@@ -1,0 +1,25 @@
+{
+  "name": "@inkshine/shell",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "is": "./bin/inkshine.mjs",
+    "inkshine": "./bin/inkshine.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@inkshine/contracts": "workspace:*",
+    "@inkshine/git-diff": "workspace:*",
+    "@inkshine/review-store": "workspace:*",
+    "@inkshine/workspace-fs": "workspace:*",
+    "ssh2": "^1.17.0"
+  },
+  "devDependencies": {
+    "@types/ssh2": "^1.15.6",
+    "esbuild": "^0.25.4"
+  }
+}

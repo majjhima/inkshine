@@ -1,0 +1,33 @@
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    openjdk-17-jdk-headless \
+    unzip \
+    && ln -s /usr/lib/jvm/java-17-openjdk-* /opt/jdk \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV JAVA_HOME=/opt/jdk
+ENV ANDROID_HOME=/opt/android-sdk
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV PATH="/opt/gradle/gradle-8.11.1/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/jdk/bin:${PATH}"
+
+RUN curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip \
+    && mkdir -p /opt/gradle \
+    && unzip -q /tmp/gradle.zip -d /opt/gradle \
+    && rm -f /tmp/gradle.zip
+
+RUN curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip \
+    && mkdir -p /opt/android-sdk/cmdline-tools /tmp/cmdline-unpack \
+    && unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-unpack \
+    && mv /tmp/cmdline-unpack/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unpack
+
+RUN bash -c 'yes | sdkmanager --sdk_root=/opt/android-sdk --licenses >/dev/null || true' \
+    && sdkmanager --sdk_root=/opt/android-sdk "platforms;android-35" "build-tools;35.0.0" \
+    && chmod -R a+rX /opt/jdk /opt/gradle /opt/android-sdk
+
+WORKDIR /workspace

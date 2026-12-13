@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag format
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+            echo "Invalid release tag format: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm audit --prod --audit-level=high
+
+  build-desktop:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+            dist_script: dist:linux
+            artifact_paths: |
+              release/*.AppImage
+              release/*.deb
+              release/PKGBUILD
+              release/inkshine-host.cjs
+          - platform: macos
+            os: macos-latest
+            dist_script: dist:mac
+            artifact_paths: |
+              release/*.dmg
+              release/*.zip
+          - platform: windows
+            os: windows-latest
+            dist_script: dist:win
+            artifact_paths: |
+              release/*.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm stage:desktop
+      - run: pnpm --dir packaging install --frozen-lockfile
+      - name: Package desktop artifacts (${{ matrix.platform }})
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          DIST_SCRIPT: ${{ matrix.dist_script }}
+        run: pnpm --dir packaging run "${DIST_SCRIPT}"
+      - name: Stage Linux extra release assets
+        if: matrix.platform == 'linux'
+        run: |
+          cp packaging/arch/PKGBUILD release/PKGBUILD
+          cp packages/host-server/dist/inkshine-host.cjs release/inkshine-host.cjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+
+  build-android:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm android:sync-assets
+      - name: Compute Android version properties
+        id: ver
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "Invalid release tag format: ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+            VER="${TAG_VER}"
+          else
+            VER="${PKG_VER}"
+          fi
+          BASE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "${BASE}"
+          CODE=$(( 10#${MAJ:-0} * 10000 + 10#${MIN:-0} * 100 + 10#${PAT:-0} ))
+          if [ "${CODE}" -le 0 ]; then CODE=1; fi
+          echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
+      - name: Decode Android release keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && { [ -z "${KEYSTORE_B64}" ] || [ -z "${KS_PASS}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASS}" ]; }; then
+            echo "Android release signing secrets are required for tagged releases." >&2
+            exit 1
+          fi
+          if [ -n "${KEYSTORE_B64}" ]; then
+            printf '%s' "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            echo "path=${RUNNER_TEMP}/release.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run Kotlin unit tests and build release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+        run: |
+          gradle -p android --no-daemon \
+            -PversionName="${VERSION_NAME}" \
+            -PversionCode="${VERSION_CODE}" \
+            testDebugUnitTest assembleRelease
+      - name: Stage Android APK
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+        run: |
+          mkdir -p release
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "release/Inkshine-${VERSION_NAME}-android-universal.apk"
+          elif [[ "${GITHUB_REF}" != refs/tags/v* ]] && [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "release/Inkshine-${VERSION_NAME}-android-universal-unsigned.apk"
+          else
+            echo "Signed release APK was not produced" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: release/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Stamp PKGBUILD version and source tarball SHA256
+        working-directory: release-assets
+        run: |
+          PKGVER="${GITHUB_REF_NAME#v}"
+          TAR_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          curl -fsSL --retry 3 "${TAR_URL}" -o /tmp/inkshine-src.tar.gz
+          TAR_SHA256="$(sha256sum /tmp/inkshine-src.tar.gz | awk '{print $1}')"
+          rm -f /tmp/inkshine-src.tar.gz
+          PKGVER="${PKGVER}" TAR_SHA256="${TAR_SHA256}" REPO_URL="https://github.com/${GITHUB_REPOSITORY}" \
+            node -e '
+              const fs = require("node:fs");
+              let src = fs.readFileSync("PKGBUILD", "utf8");
+              src = src.replace(/^pkgver=.*/m, `pkgver=${process.env.PKGVER}`);
+              src = src.replace(/^url=.*/m, `url="${process.env.REPO_URL}"`);
+              src = src.replace(/^sha256sums=\(.*\)/m, `sha256sums=(\x27${process.env.TAR_SHA256}\x27)`);
+              fs.writeFileSync("PKGBUILD", src);
+            '
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --generate-notes \
+            --title "Inkshine ${GITHUB_REF_NAME}"
