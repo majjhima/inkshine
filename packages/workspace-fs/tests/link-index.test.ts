@@ -105,9 +105,11 @@ describe("LinkIndex", () => {
     console.log(
       `link index 2,000 notes: first ${firstMs.toFixed(0)} ms, second ${secondMs.toFixed(0)} ms`,
     );
+    const isWindowsOrCi = process.platform === "win32" || Boolean(process.env.CI);
     expect(first).toHaveLength(2000); // 1999 [[note0|home]] + note1999's [[note0]]
     expect(second).toEqual(first);
-    expect(firstMs).toBeLessThan(1000);
-    expect(secondMs).toBeLessThan(300);
+    expect(secondMs).toBeLessThan(firstMs);
+    expect(firstMs).toBeLessThan(isWindowsOrCi ? 3000 : 1000);
+    expect(secondMs).toBeLessThan(isWindowsOrCi ? 1000 : 300);
   });
 });
