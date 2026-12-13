@@ -22,9 +22,10 @@ import { type AppDirectories, resolveAppDirectories } from "./paths.ts";
 export class CentralSettingsStore {
   private readonly dirs: AppDirectories;
   private readonly hotExitFileName: string;
-  // Serializes read-modify-writes of known-workspaces.json and hot-exit.json so concurrent writers don't drop entries
+  // Serializes writes of known-workspaces.json, hot-exit.json, and settings.json so concurrent writers don't drop entries or reorder state
   private knownQueue: Promise<unknown> = Promise.resolve();
   private hotExitQueue: Promise<unknown> = Promise.resolve();
+  private settingsQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     dirs: AppDirectories = resolveAppDirectories(),
@@ -111,22 +112,31 @@ export class CentralSettingsStore {
     }
   }
 
-  async saveSettings(settings: EditorSettings): Promise<Result<EditorSettings, AppError>> {
+  saveSettings(settings: EditorSettings): Promise<Result<EditorSettings, AppError>> {
     const checked = v.safeParse(EditorSettingsSchema, settings);
     if (!checked.success) {
-      return err({
-        _tag: "ValidationError",
-        message: checked.issues.map((i) => i.message).join("; "),
-      });
+      return Promise.resolve(
+        err({
+          _tag: "ValidationError",
+          message: checked.issues.map((i) => i.message).join("; "),
+        }),
+      );
     }
-    const writeRes = await writeFileAtomic(
-      this.settingsPath,
-      `${JSON.stringify(checked.output, null, 2)}\n`,
-      null,
-      { mode: 0o600 },
-    );
-    if (!writeRes.ok) return writeRes;
-    return ok(checked.output);
+    const valid = checked.output;
+    const run = this.settingsQueue
+      .catch(() => undefined)
+      .then(async (): Promise<Result<EditorSettings, AppError>> => {
+        const writeRes = await writeFileAtomic(
+          this.settingsPath,
+          `${JSON.stringify(valid, null, 2)}\n`,
+          null,
+          { mode: 0o600 },
+        );
+        if (!writeRes.ok) return writeRes;
+        return ok(valid);
+      });
+    this.settingsQueue = run;
+    return run;
   }
 
   async loadHotExitState(): Promise<Result<HotExitState, AppError>> {

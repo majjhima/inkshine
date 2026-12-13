@@ -456,4 +456,31 @@ red = "#ea6962"
       expect((await fs.stat(path.join(tmpRoot, "data", "hot-exit.json"))).mode & 0o777).toBe(0o600);
     }
   });
+
+  it("serializes concurrent CentralSettingsStore.saveSettings writes in call order", async () => {
+    const store = new CentralSettingsStore({
+      config: path.join(tmpRoot, "cfg"),
+      data: path.join(tmpRoot, "data"),
+      cache: path.join(tmpRoot, "cache"),
+    });
+    const defaultsRes = await store.loadSettings();
+    expect(defaultsRes.ok).toBe(true);
+    if (!defaultsRes.ok) return;
+    const base = defaultsRes.value;
+
+    const results = await Promise.all([
+      store.saveSettings({ ...base, vimEnabled: true }),
+      store.saveSettings({ ...base, vimEnabled: true, sidebarVisible: false }),
+      store.saveSettings({ ...base, vimEnabled: true, sidebarVisible: true }),
+      store.saveSettings({ ...base, vimEnabled: false, sidebarVisible: true }),
+    ]);
+
+    expect(results.every((r) => r.ok)).toBe(true);
+    const reloaded = await store.loadSettings();
+    expect(reloaded.ok).toBe(true);
+    if (reloaded.ok) {
+      expect(reloaded.value.vimEnabled).toBe(false);
+      expect(reloaded.value.sidebarVisible).toBe(true);
+    }
+  });
 });

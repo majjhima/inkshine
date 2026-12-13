@@ -238,6 +238,8 @@
   const diskCheckSeq = new Map<string, number>();
   let diffRefreshSeq = 0;
   let imageReloadSeq = 0;
+  let settingsSaveQueue: Promise<unknown> = Promise.resolve();
+  let themeUpdateSeq = 0;
 
   const activeTab = $derived(tabs.find((t) => samePath(t.filePath, activePath)) ?? null);
   const activeTextTab = $derived(activeTab?.kind === "text" ? activeTab : null);
@@ -597,6 +599,7 @@
     if (autosaveTimer) clearTimeout(autosaveTimer);
     if (hotExitTimer) clearTimeout(hotExitTimer);
     if (settings.autosave) await saveDirtyTabs();
+    await settingsSaveQueue.catch(() => undefined);
     await saveSessionNow();
   }
 
@@ -1649,17 +1652,28 @@
       JSON.stringify({ ...$state.snapshot(settings), ...patch }),
     ) as EditorSettings;
     settings = next;
-    await hostBridge.settings.saveSettings(next);
+    // Apply live editor and typography updates synchronously before async IPC/disk writes.
     if (patch.vimEnabled !== undefined && editorView && activeTextTab) {
       reconfigureVim(editorView, activeTextTab.managed, next.vimEnabled);
     }
     if (patch.wordWrap !== undefined && editorView && activeTextTab) {
       reconfigureWordWrap(editorView, activeTextTab.managed, next.wordWrap);
     }
-    if (patch.theme !== undefined || patch.fontSizePx !== undefined) {
+    if (patch.fontSizePx !== undefined && palette) {
+      applyPaletteToDocument(palette, next.fontSizePx);
+    }
+    const myThemeSeq =
+      patch.theme !== undefined || patch.fontSizePx !== undefined ? ++themeUpdateSeq : 0;
+    const persist = settingsSaveQueue
+      .catch(() => undefined)
+      .then(() => hostBridge.settings.saveSettings(next));
+    settingsSaveQueue = persist;
+    await persist;
+    if (myThemeSeq > 0) {
       const nextPalette = await hostBridge.theme.getActivePalette();
+      if (myThemeSeq !== themeUpdateSeq) return;
       palette = nextPalette;
-      applyPaletteToDocument(nextPalette, next.fontSizePx);
+      applyPaletteToDocument(nextPalette, settings.fontSizePx);
       if (editorView && activeTextTab) {
         reconfigureThemeMode(editorView, activeTextTab.managed, nextPalette.mode);
       }
