@@ -10,6 +10,7 @@
     HostConnectionState,
     InkshineHostBridge,
     KnownWorkspaceEntry,
+    LineEndingPreference,
     ReviewComment,
     SearchMatch,
     ThemePalette,
@@ -24,10 +25,15 @@
   import {
     applyExternalReload,
     buildEnsureTrailingNewlineTransaction,
+    buildNormalizeLineEndingsTransaction,
     createManagedEditorState,
+    detectRawLineEnding,
+    getStateLineEnding,
     jumpToLine,
     type LineEnding,
     type ManagedEditorState,
+    type RawLineEndingState,
+    reconfigureLineEnding,
     reconfigureMode,
     reconfigureThemeMode,
     reconfigureVim,
@@ -78,6 +84,9 @@
     savedDoc: Text;
     doc: Text;
     dirty: boolean;
+    lineEnding: LineEnding;
+    savedLineEnding: RawLineEndingState;
+    lineEndingNormalized: boolean;
     mode: EditorMode;
     isSvg: boolean;
     svgPreview: boolean;
@@ -147,6 +156,52 @@
   let settingsDialogOpen = $state(false);
   const defaultLineEnding: LineEnding =
     hostBridge.windowControls.platform === "win32" ? "\r\n" : "\n";
+  const MAX_REMEMBERED_FILE_LINE_ENDINGS = 200;
+
+  function lineEndingToPref(ending: LineEnding): LineEndingPreference {
+    return ending === "\r\n" ? "crlf" : "lf";
+  }
+
+  function prefToLineEnding(pref?: LineEndingPreference): LineEnding | undefined {
+    if (pref === "crlf") return "\r\n";
+    if (pref === "lf") return "\n";
+    return undefined;
+  }
+
+  function preferredLineEndingFor(filePath: string): LineEnding | undefined {
+    const map = settings.fileLineEndings;
+    if (!map) return undefined;
+    return prefToLineEnding(map[normalizePath(filePath)] ?? map[filePath]);
+  }
+
+  function rememberFileLineEnding(filePath: string, ending: LineEnding) {
+    const norm = normalizePath(filePath);
+    const nextMap: Record<string, LineEndingPreference> = { ...(settings.fileLineEndings ?? {}) };
+    delete nextMap[filePath];
+    delete nextMap[norm];
+    nextMap[norm] = lineEndingToPref(ending);
+    const keys = Object.keys(nextMap);
+    while (keys.length > MAX_REMEMBERED_FILE_LINE_ENDINGS) {
+      const oldest = keys.shift();
+      if (oldest !== undefined) delete nextMap[oldest];
+    }
+    return updateSettings({ fileLineEndings: nextMap });
+  }
+
+  function computeTabDirty(tab: TextTab, doc: Text): boolean {
+    if (!doc.eq(tab.savedDoc)) return true;
+    if (
+      (tab.savedLineEnding === "\n" || tab.savedLineEnding === "\r\n") &&
+      tab.lineEnding !== tab.savedLineEnding
+    ) {
+      return true;
+    }
+    if (tab.savedLineEnding === "mixed" && tab.lineEndingNormalized) return true;
+    if (tab.savedLineEnding === "none" && tab.lineEndingNormalized && doc.length > 0) {
+      return true;
+    }
+    return false;
+  }
   let connectionState = $state<HostConnectionState>({
     mode: hostBridge.windowControls.platform === "android" ? "local-saf" : "local",
     status: "connected",
@@ -483,6 +538,7 @@
         baseHash: t.kind === "text" ? t.savedHash : null,
         mode: t.mode,
         cursorOffset: t.cursorOffset,
+        ...(t.kind === "text" ? { lineEnding: lineEndingToPref(t.lineEnding) } : {}),
       })),
     });
   }
@@ -501,6 +557,7 @@
           baseHashOverride: (savedTab.baseHash as ContentHash | null) ?? null,
           modeOverride: savedTab.mode,
           cursorOffsetOverride: savedTab.cursorOffset,
+          lineEndingOverride: prefToLineEnding(savedTab.lineEnding),
           skipHistory: true,
         });
       }
@@ -1078,6 +1135,7 @@
     doc: string,
     mode: EditorMode,
     cursorOffset: number,
+    preferredLineEnding?: LineEnding,
   ) {
     const currentFilePath = () => tabs.find((t) => t.id === tabId)?.filePath ?? initialFilePath;
     return createManagedEditorState({
@@ -1089,6 +1147,7 @@
       touchMode: isTouch,
       themeMode: palette?.mode ?? "dark",
       defaultLineEnding,
+      preferredLineEnding: preferredLineEnding ?? preferredLineEndingFor(initialFilePath),
       initialCursorOffset: cursorOffset, // clamped by editor-core against the split doc
       wikilinks: wikilinkHostFor(currentFilePath),
       resolveAsset: (rel) => hostBridge.workspace.resolveAssetUrl(currentFilePath(), rel),
@@ -1100,8 +1159,8 @@
           target.managed = { ...target.managed, state: editorView.state };
         }
         target.doc = nextDoc;
-        // Exact comparison against savedDoc ensures undoing all edits clears dirty state
-        target.dirty = !nextDoc.eq(target.savedDoc);
+        // Exact comparison against savedDoc and line-ending state ensures undoing all edits clears dirty
+        target.dirty = computeTabDirty(target, nextDoc);
         if (suppressAutoSchedule === 0) {
           scheduleHotExitSave();
           if (target.dirty) scheduleAutosave();
@@ -1125,17 +1184,27 @@
     opts?: { forceIfDirty?: boolean; isCurrent?: () => boolean },
   ): Promise<boolean> {
     const isActive = samePath(activePath, tab.filePath) && editorView !== null;
+    const preferred = preferredLineEndingFor(tab.filePath);
+    const nextSavedLineEnding = detectRawLineEnding(content);
     if (isActive && editorView) {
       const prevSavedDoc = tab.savedDoc;
+      const prevSavedLineEnding = tab.savedLineEnding;
+      const prevNormalized = tab.lineEndingNormalized;
       // Set first: the reload's own doc change compares against it, so it never looks dirty
-      tab.savedDoc = textOf(content, defaultLineEnding);
-      if (applyExternalReload(editorView, content, defaultLineEnding)) {
+      tab.savedDoc = textOf(content, defaultLineEnding, preferred);
+      tab.savedLineEnding = nextSavedLineEnding;
+      tab.lineEndingNormalized = false;
+      if (applyExternalReload(editorView, content, defaultLineEnding, preferred)) {
+        tab.managed = { ...tab.managed, state: editorView.state };
         tab.savedDoc = tab.doc = editorView.state.doc;
+        tab.lineEnding = getStateLineEnding(editorView.state);
         tab.dirty = false;
         scheduleHotExitSave();
         return true;
       }
       tab.savedDoc = prevSavedDoc;
+      tab.savedLineEnding = prevSavedLineEnding;
+      tab.lineEndingNormalized = prevNormalized;
     }
 
     if (isActive && editorView && !(tab.isSvg && tab.svgPreview)) {
@@ -1143,7 +1212,14 @@
       tab.scrollLeft = editorView.scrollDOM.scrollLeft;
     }
 
-    const nextManaged = await buildTabState(tab.id, tab.filePath, content, tab.mode, tab.cursorOffset);
+    const nextManaged = await buildTabState(
+      tab.id,
+      tab.filePath,
+      content,
+      tab.mode,
+      tab.cursorOffset,
+      preferred,
+    );
     if (!tabs.includes(tab) || (opts?.isCurrent && !opts.isCurrent())) {
       return false;
     }
@@ -1154,6 +1230,9 @@
 
     tab.managed = nextManaged;
     tab.savedDoc = tab.doc = nextManaged.state.doc;
+    tab.lineEnding = getStateLineEnding(nextManaged.state);
+    tab.savedLineEnding = nextSavedLineEnding;
+    tab.lineEndingNormalized = false;
     tab.dirty = false;
     const head = nextManaged.state.selection.main.head;
     const lineInfo = nextManaged.state.doc.lineAt(head);
@@ -1175,6 +1254,7 @@
       baseHashOverride?: ContentHash | null;
       modeOverride?: EditorMode;
       cursorOffsetOverride?: number;
+      lineEndingOverride?: LineEnding;
       jumpLine?: number;
       jumpCol?: number;
       jumpFragment?: string;
@@ -1267,8 +1347,10 @@
       flashStatus(`${basename(canonicalPath)} is not a text file`);
       return null;
     }
+    const savedLineEnding = detectRawLineEnding(diskContent);
+    const preferredLineEnding = opts?.lineEndingOverride ?? preferredLineEndingFor(canonicalPath);
+    const hasDirtyOverride = opts?.dirtyOverride !== undefined && opts?.dirtyOverride !== null;
     const initialDoc = opts?.dirtyOverride ?? diskContent;
-    const isDirty = initialDoc !== diskContent;
     const isSvg = isSvgFile(canonicalPath);
     const tabMode: EditorMode = isSvg ? "raw" : (opts?.modeOverride ?? settings.defaultMode);
     const initialOffset = Math.max(
@@ -1277,7 +1359,24 @@
     );
 
     const tabId = createTabId();
-    const managed = await buildTabState(tabId, canonicalPath, initialDoc, tabMode, initialOffset);
+    const managed = await buildTabState(
+      tabId,
+      canonicalPath,
+      initialDoc,
+      tabMode,
+      initialOffset,
+      preferredLineEnding,
+    );
+    const activeLineEnding = getStateLineEnding(managed.state);
+    const savedDoc = hasDirtyOverride
+      ? textOf(diskContent, defaultLineEnding, preferredLineEnding)
+      : managed.state.doc;
+    const lineEndingNormalized =
+      hasDirtyOverride &&
+      ((savedLineEnding === "mixed" && detectRawLineEnding(initialDoc) !== "mixed") ||
+        (savedLineEnding === "none" && initialDoc === diskContent) ||
+        ((savedLineEnding === "\n" || savedLineEnding === "\r\n") &&
+          activeLineEnding !== savedLineEnding));
 
     const head = managed.state.selection.main.head;
     const initialLineInfo = managed.state.doc.lineAt(head);
@@ -1287,10 +1386,15 @@
       filePath: canonicalPath,
       name: basename(canonicalPath),
       managed,
-      savedHash: isDirty ? (opts?.baseHashOverride ?? snapRes.value.hash) : snapRes.value.hash,
-      savedDoc: isDirty ? textOf(diskContent, defaultLineEnding) : managed.state.doc,
+      savedHash: hasDirtyOverride
+        ? (opts?.baseHashOverride ?? snapRes.value.hash)
+        : snapRes.value.hash,
+      savedDoc,
       doc: managed.state.doc,
-      dirty: isDirty,
+      dirty: false,
+      lineEnding: activeLineEnding,
+      savedLineEnding,
+      lineEndingNormalized,
       mode: tabMode,
       isSvg,
       svgPreview: isSvg,
@@ -1303,6 +1407,7 @@
       conflictDiskContent: null,
       deletedOnDisk: false,
     };
+    newTab.dirty = computeTabDirty(newTab, newTab.doc);
 
     let targetLine = opts?.jumpLine;
     if (!targetLine && opts?.jumpFragment) {
@@ -1409,16 +1514,22 @@
         const nextState = currentState.update(eolSpec).state;
         tab.managed = { ...tab.managed, state: nextState };
         tab.doc = nextState.doc;
-        tab.dirty = !tab.doc.eq(tab.savedDoc);
+        tab.dirty = computeTabDirty(tab, tab.doc);
       }
     }
     const doc = tab.doc;
-    const res = await hostBridge.workspace.writeFile(tab.filePath, tabText(tab, doc), expectedHash);
+    const savedEnding = tab.lineEnding;
+    const writtenText = tabText(tab, doc);
+    const res = await hostBridge.workspace.writeFile(tab.filePath, writtenText, expectedHash);
     if (res.ok) {
       tab.savedHash = res.value.hash;
       tab.savedDoc = doc;
+      tab.savedLineEnding = doc.length === 0 ? "none" : detectRawLineEnding(writtenText);
+      if (tab.lineEnding === savedEnding) {
+        tab.lineEndingNormalized = false;
+      }
       // Edits typed while the write was in flight stay dirty.
-      tab.dirty = !tab.doc.eq(doc);
+      tab.dirty = computeTabDirty(tab, tab.doc);
       tab.conflictDiskContent = null;
       tab.deletedOnDisk = false;
       if (!quiet) flashStatus(`Saved ${tab.name}`);
@@ -1579,6 +1690,8 @@
       if (snapRes.value.content === tabText(tab, tab.doc)) {
         tab.savedHash = snapRes.value.hash;
         tab.savedDoc = tab.doc;
+        tab.savedLineEnding = detectRawLineEnding(snapRes.value.content);
+        tab.lineEndingNormalized = false;
         tab.dirty = false;
         tab.conflictDiskContent = null;
         scheduleHotExitSave();
@@ -1681,6 +1794,43 @@
     setActiveMode(next);
   }
 
+  function normalizeActiveLineEnding(target: LineEnding) {
+    const tab = activeTextTab;
+    if (!tab) return;
+    const isActiveView = samePath(activePath, tab.filePath) && editorView !== null;
+    if (isActiveView && editorView) {
+      suppressAutoSchedule += 1;
+      try {
+        reconfigureLineEnding(editorView, tab.managed, target);
+        tab.managed = { ...tab.managed, state: editorView.state };
+        tab.doc = editorView.state.doc;
+      } finally {
+        suppressAutoSchedule -= 1;
+      }
+    } else {
+      const spec = buildNormalizeLineEndingsTransaction(tab.managed.state, tab.managed, target);
+      const nextState = tab.managed.state.update(spec).state;
+      tab.managed = { ...tab.managed, state: nextState };
+      tab.doc = nextState.doc;
+      const head = nextState.selection.main.head;
+      const lineInfo = nextState.doc.lineAt(head);
+      tab.cursorLine = lineInfo.number;
+      tab.cursorCol = head - lineInfo.from + 1;
+      tab.cursorOffset = head;
+    }
+    tab.lineEnding = target;
+    tab.lineEndingNormalized = true;
+    tab.dirty = computeTabDirty(tab, tab.doc);
+    void rememberFileLineEnding(tab.filePath, target);
+    scheduleHotExitSave();
+    if (tab.dirty) scheduleAutosave();
+    flashStatus(
+      target === "\r\n"
+        ? `Normalized ${tab.name} to Windows (CRLF)`
+        : `Normalized ${tab.name} to Linux (LF)`,
+    );
+  }
+
   async function updateSettings(patch: Partial<EditorSettings>) {
     const next: EditorSettings = JSON.parse(
       JSON.stringify({ ...$state.snapshot(settings), ...patch }),
@@ -1779,11 +1929,23 @@
       return;
     }
     let remappedAnyTab = false;
+    let nextFileLineEndings: Record<string, LineEndingPreference> | null = null;
     for (const open of tabs) {
       const nextFilePath = remapRenamedPath(open.filePath, node.path, res.value.path);
       if (!nextFilePath) continue;
       remappedAnyTab = true;
       const prevFilePath = open.filePath;
+      const existingEndings: Record<string, LineEndingPreference> =
+        nextFileLineEndings ?? settings.fileLineEndings ?? {};
+      const prevNorm = normalizePath(prevFilePath);
+      const prevPref = existingEndings[prevNorm] ?? existingEndings[prevFilePath];
+      if (prevPref !== undefined) {
+        const updatedEndings: Record<string, LineEndingPreference> = { ...existingEndings };
+        delete updatedEndings[prevFilePath];
+        delete updatedEndings[prevNorm];
+        updatedEndings[normalizePath(nextFilePath)] = prevPref;
+        nextFileLineEndings = updatedEndings;
+      }
       if (open.kind === "text" && editorView && samePath(activePath, prevFilePath)) {
         open.managed = { ...open.managed, state: editorView.state };
       }
@@ -1808,10 +1970,12 @@
             tabText(open, open.doc),
             nextMode,
             open.cursorOffset,
+            open.lineEnding,
           );
           if (tabs.includes(open)) {
             open.managed = nextManaged;
             open.doc = nextManaged.state.doc;
+            open.lineEnding = getStateLineEnding(nextManaged.state);
             if (!open.dirty) open.savedDoc = nextManaged.state.doc;
             const head = nextManaged.state.selection.main.head;
             const lineInfo = nextManaged.state.doc.lineAt(head);
@@ -1824,6 +1988,9 @@
           }
         }
       }
+    }
+    if (nextFileLineEndings) {
+      void updateSettings({ fileLineEndings: nextFileLineEndings });
     }
     if (remappedAnyTab) {
       backlinksVersion += 1;
@@ -1881,6 +2048,20 @@
         if (activePath) void saveTab(activePath);
       },
     },
+    ...(activeTextTab
+      ? [
+          {
+            id: "cmd-eol-lf",
+            label: "File: Normalize Line Endings to Linux (LF)",
+            run: () => normalizeActiveLineEnding("\n"),
+          },
+          {
+            id: "cmd-eol-crlf",
+            label: "File: Normalize Line Endings to Windows (CRLF)",
+            run: () => normalizeActiveLineEnding("\r\n"),
+          },
+        ]
+      : []),
     {
       id: "cmd-new",
       label: "File: New File in Workspace",
@@ -3376,6 +3557,19 @@
               )}
           >
             SSH: On
+          </button>
+          <span class="status-sep">·</span>
+        {/if}
+        {#if activeTextTab}
+          <button
+            type="button"
+            class="status-btn"
+            title={`Line endings: ${activeTextTab.lineEnding === "\r\n" ? "Windows (CRLF)" : "Linux (LF)"} — click to normalize to ${activeTextTab.lineEnding === "\r\n" ? "Linux (LF)" : "Windows (CRLF)"}`}
+            aria-label={`Line endings ${activeTextTab.lineEnding === "\r\n" ? "CRLF" : "LF"}. Click to normalize to ${activeTextTab.lineEnding === "\r\n" ? "LF" : "CRLF"}`}
+            onclick={() =>
+              normalizeActiveLineEnding(activeTextTab.lineEnding === "\r\n" ? "\n" : "\r\n")}
+          >
+            {activeTextTab.lineEnding === "\r\n" ? "CRLF" : "LF"}
           </button>
           <span class="status-sep">·</span>
         {/if}

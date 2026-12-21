@@ -1,5 +1,6 @@
 import { undo } from "@codemirror/commands";
 import { Text, Transaction, type TransactionSpec } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
 import {
   buildEnsureTrailingNewlineTransaction,
@@ -7,18 +8,23 @@ import {
   computeTableGridTemplate,
   createManagedEditorState,
   detectFrontmatterRange,
+  detectRawLineEnding,
   editorIndentTab,
   editorRedo,
   editorUndo,
   extractMarkdownLinkHref,
   findBareUrls,
+  getStateLineEnding,
   insertLinePrefix,
   insertOrWrapSelection,
   isMarkdownFile,
   mapRenderedCellOffsetToRaw,
   parseMarkdownTable,
   parseStandaloneImageLine,
+  reconfigureLineEnding,
+  resolveLineEndingFor,
   splitTableRowWithOffsets,
+  textOf,
 } from "../src/index.ts";
 
 describe("@inkshine/editor-core parsers", () => {
@@ -335,5 +341,168 @@ describe("@inkshine/editor-core buildEnsureTrailingNewlineTransaction", () => {
     if (lfSpec) {
       expect(winLf.state.update(lfSpec).state.sliceDoc()).toBe("a\nb\n");
     }
+  });
+});
+
+describe("@inkshine/editor-core line-ending detection and normalization", () => {
+  it("detects LF, CRLF, mixed, bare CR, empty, and single-line states", () => {
+    expect(detectRawLineEnding("")).toBe("none");
+    expect(detectRawLineEnding("hello")).toBe("none");
+    expect(detectRawLineEnding("a\nb\n")).toBe("\n");
+    expect(detectRawLineEnding("\n")).toBe("\n");
+    expect(detectRawLineEnding("a\r\nb\r\n")).toBe("\r\n");
+    expect(detectRawLineEnding("\r\n")).toBe("\r\n");
+    expect(detectRawLineEnding("a\r\nb\nc")).toBe("mixed");
+    expect(detectRawLineEnding("a\nb\r\nc")).toBe("mixed");
+    expect(detectRawLineEnding("a\rb")).toBe("mixed");
+    expect(detectRawLineEnding("a\r\nb\rc")).toBe("mixed");
+    expect(detectRawLineEnding("a\r\r\nb")).toBe("mixed");
+    expect(detectRawLineEnding("\r")).toBe("mixed");
+  });
+
+  it("normalizes LF <-> CRLF, preserves cursor, and converts pasted text via clipboardInputFilter", async () => {
+    const managed = await createManagedEditorState({
+      filePath: "note.md",
+      doc: "one\ntwo\nthree\n",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      initialCursorOffset: 6,
+    });
+    let current = managed.state;
+    const target = {
+      get state() {
+        return current;
+      },
+      dispatch(spec: Transaction | TransactionSpec) {
+        current = spec instanceof Transaction ? spec.state : current.update(spec).state;
+      },
+    };
+
+    expect(getStateLineEnding(current)).toBe("\n");
+    reconfigureLineEnding(target, managed, "\r\n");
+    expect(getStateLineEnding(current)).toBe("\r\n");
+    expect(current.lineBreak).toBe("\r\n");
+    expect(current.sliceDoc()).toBe("one\r\ntwo\r\nthree\r\n");
+    expect(current.selection.main.head).toBe(6);
+
+    const crlfFilters = current.facet(EditorView.clipboardInputFilter);
+    const pastedForCrlf = crlfFilters.reduce((txt, fn) => fn(txt, current), "x\ny\r\nz\rw");
+    expect(pastedForCrlf).toBe("x\r\ny\r\nz\r\nw");
+    current = current.update(current.replaceSelection(pastedForCrlf)).state;
+    expect(detectRawLineEnding(current.sliceDoc())).toBe("\r\n");
+
+    const beforeLfCursor = current.selection.main.head;
+    reconfigureLineEnding(target, managed, "\n");
+    expect(getStateLineEnding(current)).toBe("\n");
+    expect(current.lineBreak).toBe("\n");
+    expect(current.selection.main.head).toBe(beforeLfCursor);
+    expect(detectRawLineEnding(current.sliceDoc())).toBe("\n");
+
+    const lfFilters = current.facet(EditorView.clipboardInputFilter);
+    const pastedForLf = lfFilters.reduce((txt, fn) => fn(txt, current), "p\r\nq\rr\ns");
+    expect(pastedForLf).toBe("p\nq\nr\ns");
+    current = current.update(current.replaceSelection(pastedForLf)).state;
+    expect(detectRawLineEnding(current.sliceDoc())).toBe("\n");
+  });
+
+  it("opens mixed and bare-CR files byte-for-byte and normalizes stray CR cleanly", async () => {
+    const cases = ["a\r\nb\nc\r\n", "a\rb\n", "a\r\r\nb", "a\rb", "a\nb\r"];
+    for (const raw of cases) {
+      for (const ending of ["\n", "\r\n"] as const) {
+        const managed = await createManagedEditorState({
+          filePath: "mixed.txt",
+          doc: raw,
+          mode: "raw",
+          vimEnabled: false,
+          themeMode: "dark",
+          initialCursorOffset: raw.indexOf("\r") + 1,
+        });
+        // Zero-byte mutation on open
+        expect(managed.state.sliceDoc()).toBe(raw);
+
+        let current = managed.state;
+        const target = {
+          get state() {
+            return current;
+          },
+          dispatch(spec: Transaction | TransactionSpec) {
+            current = spec instanceof Transaction ? spec.state : current.update(spec).state;
+          },
+        };
+        reconfigureLineEnding(target, managed, ending);
+        expect(getStateLineEnding(current)).toBe(ending);
+        expect(current.sliceDoc()).toBe(raw.replace(/\r\n|\r|\n/g, ending));
+        expect(current.selection.main.head).toBeGreaterThanOrEqual(0);
+        expect(current.selection.main.head).toBeLessThanOrEqual(current.doc.length);
+        for (let i = 1; i <= current.doc.lines; i += 1) {
+          const lineText = current.doc.line(i).text;
+          expect(lineText.includes("\r")).toBe(false);
+          expect(lineText.includes("\n")).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("honors preferredLineEnding for none files without mutating existing LF or CRLF files", async () => {
+    expect(resolveLineEndingFor("", "\n", "\r\n")).toBe("\r\n");
+    expect(resolveLineEndingFor("hello", "\r\n", "\n")).toBe("\n");
+    expect(resolveLineEndingFor("a\nb\n", "\n", "\r\n")).toBe("\n");
+    expect(resolveLineEndingFor("a\r\nb\r\n", "\r\n", "\n")).toBe("\r\n");
+
+    const emptyPref = await createManagedEditorState({
+      filePath: "empty.md",
+      doc: "",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\n",
+      preferredLineEnding: "\r\n",
+    });
+    expect(emptyPref.state.sliceDoc()).toBe("");
+    expect(getStateLineEnding(emptyPref.state)).toBe("\r\n");
+
+    const singlePref = await createManagedEditorState({
+      filePath: "single.md",
+      doc: "hello",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\n",
+      preferredLineEnding: "\r\n",
+    });
+    expect(singlePref.state.sliceDoc()).toBe("hello");
+    expect(getStateLineEnding(singlePref.state)).toBe("\r\n");
+    const singleEol = buildEnsureTrailingNewlineTransaction(singlePref.state);
+    expect(singleEol).not.toBeNull();
+    if (singleEol) {
+      expect(singlePref.state.update(singleEol).state.sliceDoc()).toBe("hello\r\n");
+    }
+    expect(buildExternalReloadTransaction(singlePref.state, "world", "\n", "\r\n")).not.toBeNull();
+    expect(textOf("world", "\n", "\r\n").eq(singlePref.state.toText("world"))).toBe(true);
+
+    const lfKept = await createManagedEditorState({
+      filePath: "lf.md",
+      doc: "a\nb\n",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\r\n",
+      preferredLineEnding: "\r\n",
+    });
+    expect(lfKept.state.sliceDoc()).toBe("a\nb\n");
+    expect(getStateLineEnding(lfKept.state)).toBe("\n");
+
+    const crlfKept = await createManagedEditorState({
+      filePath: "crlf.md",
+      doc: "a\r\nb\r\n",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\n",
+      preferredLineEnding: "\n",
+    });
+    expect(crlfKept.state.sliceDoc()).toBe("a\r\nb\r\n");
+    expect(getStateLineEnding(crlfKept.state)).toBe("\r\n");
   });
 });

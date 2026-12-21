@@ -6,6 +6,9 @@ export type EditorMode = v.InferOutput<typeof EditorModeSchema>;
 export const ThemePreferenceSchema = v.picklist(["omarchy", "system", "dark", "light"]);
 export type ThemePreference = v.InferOutput<typeof ThemePreferenceSchema>;
 
+export const LineEndingPreferenceSchema = v.picklist(["lf", "crlf"]);
+export type LineEndingPreference = v.InferOutput<typeof LineEndingPreferenceSchema>;
+
 export const HostConnectionModeSchema = v.picklist([
   "local",
   "local-saf",
@@ -121,6 +124,7 @@ export const EditorSettingsSchema = v.object({
   remoteHostEnabled: v.optional(v.boolean(), false),
   remoteAllowedRoots: v.optional(v.array(v.string()), []),
   remoteAllowAnyFolder: v.optional(v.boolean(), false),
+  fileLineEndings: v.optional(v.record(v.string(), LineEndingPreferenceSchema), {}),
 });
 export type EditorSettings = v.InferOutput<typeof EditorSettingsSchema>;
 
@@ -139,6 +143,7 @@ export const DEFAULT_SETTINGS: EditorSettings = {
   remoteHostEnabled: false,
   remoteAllowedRoots: [],
   remoteAllowAnyFolder: false,
+  fileLineEndings: {},
 };
 
 export const ThemePaletteSchema = v.object({
@@ -168,6 +173,7 @@ export const HotExitTabSchema = v.object({
   baseHash: v.nullable(v.string()),
   mode: EditorModeSchema,
   cursorOffset: v.pipe(v.number(), v.integer(), v.minValue(0)),
+  lineEnding: v.optional(LineEndingPreferenceSchema),
 });
 export type HotExitTab = v.InferOutput<typeof HotExitTabSchema>;
 

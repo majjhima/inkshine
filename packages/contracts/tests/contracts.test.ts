@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SETTINGS,
   EditorSettingsSchema,
+  HotExitTabSchema,
   ReviewCommentSchema,
   err,
   flatMapResult,
@@ -38,5 +39,44 @@ describe("@inkshine/contracts", () => {
       updatedAt: "2026-11-25T23:00:00Z",
     });
     expect(commentCheck.success).toBe(true);
+  });
+
+  it("defaults fileLineEndings for legacy settings and validates per-file lineEnding fields", () => {
+    const { fileLineEndings: _omitted, ...legacySettings } = DEFAULT_SETTINGS;
+    const legacyParsed = v.safeParse(EditorSettingsSchema, legacySettings);
+    expect(legacyParsed.success).toBe(true);
+    if (legacyParsed.success) {
+      expect(legacyParsed.output.fileLineEndings).toEqual({});
+    }
+
+    const withEndings = v.safeParse(EditorSettingsSchema, {
+      ...DEFAULT_SETTINGS,
+      fileLineEndings: {
+        "/notes/win.md": "crlf",
+        "/notes/unix.md": "lf",
+      },
+    });
+    expect(withEndings.success).toBe(true);
+
+    expect(
+      v.safeParse(HotExitTabSchema, {
+        filePath: "/notes/a.md",
+        dirtyContent: null,
+        baseHash: null,
+        mode: "wysiwyg",
+        cursorOffset: 0,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      v.safeParse(HotExitTabSchema, {
+        filePath: "/notes/win.md",
+        dirtyContent: null,
+        baseHash: null,
+        mode: "raw",
+        cursorOffset: 2,
+        lineEnding: "crlf",
+      }).success,
+    ).toBe(true);
   });
 });

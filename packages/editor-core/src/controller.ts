@@ -56,6 +56,7 @@ import { inkshineBaseTheme } from "./theme.ts";
 import { type WikilinkHost, openWikilinkAtCursor, wikilinkExtensions } from "./wikilinks.ts";
 
 export type LineEnding = "\n" | "\r\n";
+export type RawLineEndingState = LineEnding | "mixed" | "none";
 
 export interface DocumentStateOptions {
   readonly filePath: string;
@@ -66,6 +67,7 @@ export interface DocumentStateOptions {
   readonly touchMode?: boolean;
   readonly themeMode: "dark" | "light";
   readonly defaultLineEnding?: LineEnding;
+  readonly preferredLineEnding?: LineEnding;
   readonly initialCursorOffset?: number;
   readonly resolveAsset?: (relativePath: string) => string;
   readonly onOpenLink?: OpenLinkHandler;
@@ -81,6 +83,7 @@ export interface ManagedEditorState {
   readonly isMarkdown: boolean;
   readonly languageName: string;
   readonly touchMode: boolean;
+  readonly lineEndingCompartment: Compartment;
   readonly modeCompartment: Compartment;
   readonly vimCompartment: Compartment;
   readonly selectionCompartment: Compartment;
@@ -144,6 +147,7 @@ export async function createManagedEditorState(
 ): Promise<ManagedEditorState> {
   const isMd = isMarkdownFile(options.filePath);
   const touchMode = Boolean(options.touchMode);
+  const lineEndingCompartment = new Compartment();
   const modeCompartment = new Compartment();
   const vimCompartment = new Compartment();
   const selectionCompartment = new Compartment();
@@ -181,14 +185,19 @@ export async function createManagedEditorState(
 
   // Split once with the same rule as the separator, and clamp against the Text: "\r\n" counts as 1 there.
   const defaultLineEnding = options.defaultLineEnding ?? "\n";
-  const text = textOf(options.doc, defaultLineEnding);
+  const initialLineEnding = resolveLineEndingFor(
+    options.doc,
+    defaultLineEnding,
+    options.preferredLineEnding,
+  );
+  const text = textOf(options.doc, defaultLineEnding, options.preferredLineEnding);
   const initialAnchor = Math.max(0, Math.min(options.initialCursorOffset ?? 0, text.length));
 
   const state = EditorState.create({
     doc: text,
     selection: { anchor: initialAnchor },
     extensions: [
-      lineSeparatorExtension(options.doc, defaultLineEnding),
+      lineEndingCompartment.of(lineSeparatorExtensionsFor(initialLineEnding)),
       vimCompartment.of(options.vimEnabled ? vim() : []),
       themeModeCompartment.of(themeModeFacet.of(options.themeMode)),
       history(),
@@ -223,6 +232,7 @@ export async function createManagedEditorState(
     isMarkdown: isMd,
     languageName,
     touchMode,
+    lineEndingCompartment,
     modeCompartment,
     vimCompartment,
     selectionCompartment,
@@ -281,36 +291,138 @@ export { Text };
 
 /**
  * CodeMirror turns CRLF into LF by default, which would rewrite every line ending on save.
- * A file with any CRLF keeps "\r\n" as its separator, so state.sliceDoc() gives back the same bytes.
+ * Configuring EditorState.lineSeparator explicitly keeps CRLF, LF, and mixed/bare-CR files
+ * byte-for-byte intact on open (state.sliceDoc() returns the exact original bytes).
  * (Text.toString() always joins with "\n": callers must pass state.lineBreak when serializing.)
- * shortcut: a file mixing CRLF and bare LF shows the bare LF inside a line; fine until someone hits it.
  */
-function lineSeparatorFor(
-  content: string,
-  defaultLineEnding: LineEnding = "\n",
-): string | undefined {
-  // Only when every break is CRLF: a mostly-LF file with a stray CRLF must not become a few giant lines.
-  if (content.includes("\r\n") && !/(^|[^\r])\n/.test(content)) return "\r\n";
-  if (!content.includes("\n") && !content.includes("\r") && defaultLineEnding === "\r\n") {
+export function detectRawLineEnding(content: string): RawLineEndingState {
+  const hasLf = content.includes("\n");
+  const hasCr = content.includes("\r");
+  if (!hasLf && !hasCr) return "none";
+  if (hasLf && !hasCr) return "\n";
+  if (content.includes("\r\n") && !/(^|[^\r])\n/.test(content) && !/\r(?!\n)/.test(content)) {
     return "\r\n";
   }
-  return undefined;
+  return "mixed";
 }
 
-function lineSeparatorExtension(content: string, defaultLineEnding: LineEnding = "\n"): Extension {
-  const sep = lineSeparatorFor(content, defaultLineEnding);
-  if (!sep) return [];
-  return [
-    EditorState.lineSeparator.of(sep),
-    // Enter already inserts state.lineBreak; pasted text needs its breaks converted too.
-    EditorView.clipboardInputFilter.of((text) => text.replace(/\r?\n/g, sep)),
-  ];
+export function resolveLineEndingFor(
+  content: string,
+  defaultLineEnding: LineEnding = "\n",
+  preferredLineEnding?: LineEnding,
+): LineEnding {
+  const raw = detectRawLineEnding(content);
+  if (raw === "\r\n") return "\r\n";
+  if (raw === "\n") return "\n";
+  if (raw === "none") return preferredLineEnding ?? defaultLineEnding;
+  return "\n";
+}
+
+function lineSeparatorExtensionsFor(sep: LineEnding): Extension {
+  return sep === "\r\n"
+    ? [
+        EditorState.lineSeparator.of("\r\n"),
+        // Enter already inserts state.lineBreak; pasted text needs its breaks converted too.
+        EditorView.clipboardInputFilter.of((text) => text.replace(/\r\n?|\n/g, "\r\n")),
+      ]
+    : [
+        EditorState.lineSeparator.of("\n"),
+        EditorView.clipboardInputFilter.of((text) => text.replace(/\r\n?/g, "\n")),
+      ];
+}
+
+export function getStateLineEnding(state: EditorState): LineEnding {
+  return state.lineBreak === "\r\n" ? "\r\n" : "\n";
+}
+
+/**
+ * Reconfigures the active line ending and normalizes any stray CR/LF characters inside lines
+ * (from mixed line endings or bare CRs) in a single transaction.
+ */
+export function buildNormalizeLineEndingsTransaction(
+  state: EditorState,
+  managed: ManagedEditorState,
+  target: LineEnding,
+): TransactionSpec {
+  const doc = state.doc;
+  const currentSep = getStateLineEnding(state);
+  const lineBreakText = Text.of(["", ""]);
+  const changeSpecs: { from: number; to: number; insert: string | Text }[] = [];
+
+  for (let i = 1; i <= doc.lines; i += 1) {
+    const line = doc.line(i);
+    const text = line.text;
+    if (!text.includes("\r") && !text.includes("\n")) continue;
+
+    // When split on "\n", a trailing "\r" on a non-last line paired with the following "\n" break.
+    const trailingPairedCr = currentSep === "\n" && i < doc.lines && text.endsWith("\r");
+    const scanEnd = trailingPairedCr ? text.length - 1 : text.length;
+
+    let pos = 0;
+    while (pos < scanEnd) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 13) {
+        if (pos + 1 < scanEnd && text.charCodeAt(pos + 1) === 10) {
+          changeSpecs.push({
+            from: line.from + pos,
+            to: line.from + pos + 2,
+            insert: lineBreakText,
+          });
+          pos += 2;
+        } else {
+          changeSpecs.push({
+            from: line.from + pos,
+            to: line.from + pos + 1,
+            insert: lineBreakText,
+          });
+          pos += 1;
+        }
+      } else if (ch === 10) {
+        changeSpecs.push({
+          from: line.from + pos,
+          to: line.from + pos + 1,
+          insert: lineBreakText,
+        });
+        pos += 1;
+      } else {
+        pos += 1;
+      }
+    }
+    if (trailingPairedCr) {
+      changeSpecs.push({ from: line.to - 1, to: line.to, insert: "" });
+    }
+  }
+
+  const effect = managed.lineEndingCompartment.reconfigure(lineSeparatorExtensionsFor(target));
+  if (changeSpecs.length === 0) {
+    return { effects: effect };
+  }
+
+  const changes = state.changes(changeSpecs);
+  return {
+    changes,
+    selection: state.selection.map(changes),
+    effects: effect,
+    annotations: [Transaction.addToHistory.of(false)],
+  };
+}
+
+export function reconfigureLineEnding(
+  view: EditorDispatchTarget,
+  managed: ManagedEditorState,
+  target: LineEnding,
+): void {
+  view.dispatch(buildNormalizeLineEndingsTransaction(view.state, managed, target));
 }
 
 /** Split a string into a Text the same way the editor does for that content. */
-export function textOf(content: string, defaultLineEnding: LineEnding = "\n"): Text {
-  const sep = lineSeparatorFor(content, defaultLineEnding);
-  return Text.of(sep ? content.split(sep) : content.split(/\r\n?|\n/));
+export function textOf(
+  content: string,
+  defaultLineEnding: LineEnding = "\n",
+  preferredLineEnding?: LineEnding,
+): Text {
+  const sep = resolveLineEndingFor(content, defaultLineEnding, preferredLineEnding);
+  return Text.of(content.split(sep));
 }
 
 /**
@@ -335,8 +447,12 @@ export function buildExternalReloadTransaction(
   state: EditorState,
   newContent: string,
   defaultLineEnding: LineEnding = "\n",
+  preferredLineEnding?: LineEnding,
 ): TransactionSpec | null {
-  if (state.facet(EditorState.lineSeparator) !== lineSeparatorFor(newContent, defaultLineEnding)) {
+  if (
+    getStateLineEnding(state) !==
+    resolveLineEndingFor(newContent, defaultLineEnding, preferredLineEnding)
+  ) {
     return null;
   }
   const prevHead = state.selection.main.head;
@@ -350,14 +466,20 @@ export function buildExternalReloadTransaction(
 
 /**
  * Swaps in new disk content, keeping cursor and scroll. Returns false when the new content uses a
- * different line separator: the caller must rebuild the state (the separator is fixed per state).
+ * different line separator: the caller must rebuild the state.
  */
 export function applyExternalReload(
   view: EditorView,
   newContent: string,
   defaultLineEnding: LineEnding = "\n",
+  preferredLineEnding?: LineEnding,
 ): boolean {
-  const spec = buildExternalReloadTransaction(view.state, newContent, defaultLineEnding);
+  const spec = buildExternalReloadTransaction(
+    view.state,
+    newContent,
+    defaultLineEnding,
+    preferredLineEnding,
+  );
   if (!spec) return false;
   const prevScrollTop = view.scrollDOM.scrollTop;
   const prevScrollLeft = view.scrollDOM.scrollLeft;
