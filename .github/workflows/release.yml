@@ -155,9 +155,14 @@ jobs:
           VERSION_NAME: ${{ steps.ver.outputs.version_name }}
           VERSION_CODE: ${{ steps.ver.outputs.version_code }}
         run: |
+          GRADLE_SIGNING_ARGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            GRADLE_SIGNING_ARGS+=("-PrequireSigning=true")
+          fi
           gradle -p android --no-daemon \
             -PversionName="${VERSION_NAME}" \
             -PversionCode="${VERSION_CODE}" \
+            "${GRADLE_SIGNING_ARGS[@]}" \
             testDebugUnitTest assembleRelease
       - name: Stage Android APK
         env:
