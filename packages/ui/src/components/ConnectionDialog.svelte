@@ -104,6 +104,9 @@
   const affectedSshProfiles = $derived(
     selectedSshKey ? sshProfiles.filter((p) => p.keyId === selectedSshKey.id) : [],
   );
+  const editingSshProfile = $derived(
+    sshEditingProfileId ? (sshProfiles.find((p) => p.id === sshEditingProfileId) ?? null) : null,
+  );
   const unlockedKeyCount = $derived(sshAgentStatus?.unlockedKeyIds.length ?? 0);
   const selectedSshKeyUnlocked = $derived(
     Boolean(selectedSshKey?.unlocked) ||
@@ -610,6 +613,10 @@
     sshRemoteDisabled = false;
     if (!trustFingerprint) sshChallenge = null;
 
+    const requestedWorkspace = profileOverride
+      ? profileOverride.lastWorkspace?.trim() || profileOverride.workspace?.trim() || undefined
+      : sshWorkspace.trim() || undefined;
+
     const res = await connection.connectSsh({
       profileId: profileOverride?.id ?? sshEditingProfileId,
       name: (profileOverride?.name ?? sshName).trim() || targetHost,
@@ -620,7 +627,7 @@
       proxyJump: (profileOverride?.proxyJump ?? sshProxyJump).trim() || undefined,
       passphrase: sshPassphrase || undefined,
       password: sshPassword || undefined,
-      workspace: (profileOverride?.workspace ?? sshWorkspace).trim() || undefined,
+      workspace: requestedWorkspace,
       remotePlatform: profileOverride?.remotePlatform ?? sshRemotePlatform,
       trustFingerprint,
       saveProfile: profileOverride ? false : sshSaveOnConnect,
@@ -643,12 +650,12 @@
       await refreshSshLists();
 
       const activeRoot = await workspace.getWorkspaceRoot();
-      if (activeRoot && (profileOverride?.workspace ?? sshWorkspace).trim()) {
+      if (activeRoot) {
         onOpenWorkspace(activeRoot);
         onClose();
         return;
       }
-      await loadDirectories(activeRoot ?? undefined);
+      await loadDirectories(undefined);
       return;
     }
 
@@ -906,6 +913,7 @@
             {#if sshProfiles.length > 0}
               <div class="ssh-profiles" role="list" aria-label="Saved SSH hosts">
                 {#each sshProfiles as profile (profile.id)}
+                  {@const displayWorkspace = profile.lastWorkspace || profile.workspace}
                   <div class="ssh-profile-row" role="listitem">
                     <button
                       type="button"
@@ -915,7 +923,7 @@
                     >
                       <span class="ssh-profile-name">{profile.name}</span>
                       <span class="ssh-profile-meta">
-                        {profile.username ? `${profile.username}@` : ""}{profile.host}:{profile.port}{profile.workspace ? ` · ${profile.workspace}` : ""}
+                        {profile.username ? `${profile.username}@` : ""}{profile.host}:{profile.port}{displayWorkspace ? ` · ${displayWorkspace}` : ""}
                       </span>
                     </button>
                     <button
@@ -967,7 +975,9 @@
               <input
                 type="text"
                 bind:value={sshWorkspace}
-                placeholder="Remote workspace folder (optional — leave blank to pick from allowed folders)"
+                placeholder={editingSshProfile?.lastWorkspace && !sshWorkspace.trim()
+                  ? `Last folder: ${editingSshProfile.lastWorkspace} (leave blank to reuse)`
+                  : "Remote workspace folder (optional — leave blank to pick from allowed folders)"}
                 aria-label="Remote workspace path"
               />
 

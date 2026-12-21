@@ -158,6 +158,18 @@ function checkKnownHostsLines(
   };
 }
 
+export function resolveSshConnectWorkspace(
+  explicitWorkspace: string | undefined,
+  profile: SshHostProfile | null | undefined,
+): string | undefined {
+  return (
+    explicitWorkspace?.trim() ||
+    profile?.lastWorkspace?.trim() ||
+    profile?.workspace?.trim() ||
+    undefined
+  );
+}
+
 export class DesktopSshStore {
   readonly sshDir: string;
   readonly knownHostsFile: string;
@@ -303,6 +315,8 @@ export class DesktopSshStore {
   saveProfile(input: Omit<SshHostProfile, "id"> & { readonly id?: string }): SshHostProfile {
     const current = this.listProfiles();
     const id = input.id?.trim() || crypto.randomUUID();
+    const existing = current.find((p) => p.id === id);
+    const resolvedLastWorkspace = input.lastWorkspace?.trim() || existing?.lastWorkspace?.trim();
     const clean: SshHostProfile = {
       id,
       name: input.name.trim() || input.host.trim(),
@@ -315,11 +329,32 @@ export class DesktopSshStore {
         : {}),
       ...(input.proxyJump?.trim() ? { proxyJump: input.proxyJump.trim() } : {}),
       ...(input.workspace?.trim() ? { workspace: input.workspace.trim() } : {}),
+      ...(resolvedLastWorkspace ? { lastWorkspace: resolvedLastWorkspace } : {}),
       remotePlatform: input.remotePlatform ?? "auto",
       ...(input.lastConnectedAt ? { lastConnectedAt: input.lastConnectedAt } : {}),
     };
     this.saveProfiles([clean, ...current.filter((p) => p.id !== id)]);
     return clean;
+  }
+
+  updateProfileLastWorkspace(profileId: string, workspaceRoot: string): SshHostProfile | null {
+    const cleanId = profileId.trim();
+    if (!cleanId) return null;
+    const cleanWorkspace = workspaceRoot.trim();
+    const current = this.listProfiles();
+    const idx = current.findIndex((p) => p.id === cleanId);
+    if (idx < 0) return null;
+    const existing = current[idx];
+    if (!existing) return null;
+    if ((existing.lastWorkspace ?? "") === cleanWorkspace) return existing;
+    const { lastWorkspace: _prev, ...rest } = existing;
+    const updated: SshHostProfile = cleanWorkspace
+      ? { ...rest, lastWorkspace: cleanWorkspace }
+      : rest;
+    const next = [...current];
+    next[idx] = updated;
+    this.saveProfiles(next);
+    return updated;
   }
 
   deleteProfile(profileId: string): void {

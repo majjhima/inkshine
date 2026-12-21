@@ -202,4 +202,70 @@ class SshReconnectPolicyTest {
     assertEquals("password", missingMetaAndBlobs.authRequired)
     assertFalse(missingMetaAndBlobs.passphraseFallback)
   }
+
+  @Test
+  fun `resolves remembered connection workspace only for matching profile or target`() {
+    val cfg = StoredConnectionConfig(
+      mode = "ssh",
+      remoteUrl = "",
+      remoteToken = "",
+      termuxPort = 48731,
+      sshProfileId = "prof-a",
+      sshTarget = "Alice@DevBox.Local:2222",
+      sshLastWorkspace = "  /srv/dev-last  ",
+    )
+
+    // Same profile matches even if target formatting differs
+    assertTrue(SshReconnectPolicy.matchesRememberedSshTarget("prof-a", "other@host", cfg))
+    assertEquals(
+      "/srv/dev-last",
+      SshReconnectPolicy.resolveRememberedConnectionWorkspace("prof-a", "other@host", cfg),
+    )
+
+    // Distinct saved profile never bleeds even when target matches
+    assertFalse(SshReconnectPolicy.matchesRememberedSshTarget("prof-b", "alice@devbox.local:2222", cfg))
+    assertNull(
+      SshReconnectPolicy.resolveRememberedConnectionWorkspace("prof-b", "alice@devbox.local:2222", cfg),
+    )
+
+    // Same target matches case-insensitively when no profileId is supplied
+    assertTrue(SshReconnectPolicy.matchesRememberedSshTarget(null, "alice@devbox.local:2222", cfg))
+    assertEquals(
+      "/srv/dev-last",
+      SshReconnectPolicy.resolveRememberedConnectionWorkspace(null, "alice@devbox.local:2222", cfg),
+    )
+
+    // Different host never bleeds
+    assertFalse(SshReconnectPolicy.matchesRememberedSshTarget(null, "alice@otherbox.local:2222", cfg))
+    assertNull(
+      SshReconnectPolicy.resolveRememberedConnectionWorkspace(null, "alice@otherbox.local:2222", cfg),
+    )
+
+    // Blank targets never match
+    val blankCfg = cfg.copy(sshProfileId = "", sshTarget = "")
+    assertFalse(SshReconnectPolicy.matchesRememberedSshTarget(null, "", blankCfg))
+    assertNull(SshReconnectPolicy.resolveRememberedConnectionWorkspace(null, "", blankCfg))
+    assertFalse(SshReconnectPolicy.matchesRememberedSshTarget(null, "alice@devbox", blankCfg))
+  }
+
+  @Test
+  fun `resolveEffectiveWorkspace enforces priority order and ignores blank values`() {
+    assertEquals(
+      "/explicit",
+      SshReconnectPolicy.resolveEffectiveWorkspace("/explicit", "/prof-last", "/prof-default", "/conn-last"),
+    )
+    assertEquals(
+      "/prof-last",
+      SshReconnectPolicy.resolveEffectiveWorkspace("  ", " /prof-last ", "/prof-default", "/conn-last"),
+    )
+    assertEquals(
+      "/prof-default",
+      SshReconnectPolicy.resolveEffectiveWorkspace(null, " ", " /prof-default ", "/conn-last"),
+    )
+    assertEquals(
+      "/conn-last",
+      SshReconnectPolicy.resolveEffectiveWorkspace(null, null, "", " /conn-last "),
+    )
+    assertNull(SshReconnectPolicy.resolveEffectiveWorkspace("", "  ", null, " "))
+  }
 }

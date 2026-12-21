@@ -186,4 +186,41 @@ class LocalAppStorageTest {
       tmp.deleteRecursively()
     }
   }
+
+  @Test
+  fun persistsSshLastWorkspaceWithLegacyDefault() {
+    val tmp = Files.createTempDirectory("inkshine-android-ssh-ws-test").toFile()
+    try {
+      val storage = LocalAppStorage(tmp)
+      assertEquals("", storage.loadConnectionConfig().sshLastWorkspace)
+
+      storage.saveConnectionConfig(
+        StoredConnectionConfig(
+          mode = "ssh",
+          remoteUrl = "",
+          remoteToken = "",
+          termuxPort = 48731,
+          sshProfileId = "prof-1",
+          sshTarget = "alice@devbox",
+          sshLastWorkspace = "/srv/notes",
+        ),
+      )
+      assertEquals("/srv/notes", storage.loadConnectionConfig().sshLastWorkspace)
+
+      File(tmp, "connection.json").writeText(
+        """
+        {
+          "mode": "ssh",
+          "remoteUrl": "",
+          "termuxPort": 48731,
+          "sshTarget": "alice@host"
+        }
+        """.trimIndent(),
+        Charsets.UTF_8,
+      )
+      assertEquals("", storage.loadConnectionConfig().sshLastWorkspace)
+    } finally {
+      tmp.deleteRecursively()
+    }
+  }
 }

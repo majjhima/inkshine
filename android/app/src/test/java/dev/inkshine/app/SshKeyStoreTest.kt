@@ -487,4 +487,119 @@ class SshKeyStoreTest {
     assertNull(noPubMeta.authorizedKeysEntry())
     assertFalse(noPubMeta.toJson().has("authorizedKeysEntry"))
   }
+
+  @Test
+  fun `persists preserves and updates profile lastWorkspace with legacy json compatibility`() {
+    val store = SshKeyStore(tempDir, TestXorCipher())
+
+    // Legacy JSON without lastWorkspace deserializes cleanly and omits lastWorkspace on toJson()
+    val legacyJson = org.json.JSONObject().apply {
+      put("id", "legacy-prof")
+      put("name", "Legacy")
+      put("host", "legacy.local")
+      put("port", 22)
+      put("username", "alice")
+      put("workspace", "/srv/initial")
+    }
+    val legacyRecord = SshHostProfileRecord.fromJson(legacyJson)
+    assertNotNull(legacyRecord)
+    assertNull(legacyRecord!!.lastWorkspace)
+    assertFalse(legacyRecord.toJson().has("lastWorkspace"))
+
+    // Round-trip saveProfile trims whitespace and persists to disk
+    val p1 = store.saveProfile(
+      SshHostProfileRecord(
+        id = "p-1",
+        name = "One",
+        host = "one.local",
+        port = 22,
+        username = "alice",
+        workspace = "/srv/default",
+        lastWorkspace = "  /srv/recent  ",
+      ),
+    )
+    assertEquals("/srv/recent", p1.lastWorkspace)
+    assertEquals("/srv/recent", store.findProfile("p-1")?.lastWorkspace)
+    assertEquals("/srv/recent", p1.toJson().optString("lastWorkspace"))
+
+    val p2 = store.saveProfile(
+      SshHostProfileRecord(
+        id = "p-2",
+        name = "Two",
+        host = "two.local",
+        port = 2222,
+        username = "bob",
+      ),
+    )
+    assertEquals(listOf("p-2", "p-1"), store.listProfiles().map { it.id })
+    assertNull(p2.lastWorkspace)
+
+    // saveProfile preserves existing lastWorkspace when omitted or blank
+    store.saveProfile(
+      SshHostProfileRecord(
+        id = "p-1",
+        name = "One Updated",
+        host = "one.local",
+        port = 22,
+        username = "alice",
+        workspace = "/srv/default",
+        lastWorkspace = null,
+      ),
+    )
+    assertEquals("/srv/recent", store.findProfile("p-1")?.lastWorkspace)
+    store.saveProfile(
+      SshHostProfileRecord(
+        id = "p-1",
+        name = "One Updated 2",
+        host = "one.local",
+        port = 22,
+        username = "alice",
+        workspace = "/srv/default",
+        lastWorkspace = "   ",
+      ),
+    )
+    assertEquals("/srv/recent", store.findProfile("p-1")?.lastWorkspace)
+
+    // Explicit non-blank lastWorkspace replaces existing value
+    store.saveProfile(
+      SshHostProfileRecord(
+        id = "p-1",
+        name = "One Updated 3",
+        host = "one.local",
+        port = 22,
+        username = "alice",
+        workspace = "/srv/default",
+        lastWorkspace = "/srv/explicit",
+      ),
+    )
+    assertEquals("/srv/explicit", store.findProfile("p-1")?.lastWorkspace)
+
+    // Re-add order check before updateProfileLastWorkspace
+    assertEquals(listOf("p-1", "p-2"), store.listProfiles().map { it.id })
+
+    // updateProfileLastWorkspace updates in place, preserves order/fields, and trims
+    val updatedP2 = store.updateProfileLastWorkspace("p-2", "  /srv/p2-last  ")
+    assertNotNull(updatedP2)
+    assertEquals("/srv/p2-last", updatedP2!!.lastWorkspace)
+    assertEquals("Two", updatedP2.name)
+    assertEquals(2222, updatedP2.port)
+    assertEquals(listOf("p-1", "p-2"), store.listProfiles().map { it.id })
+    assertEquals("/srv/p2-last", store.findProfile("p-2")?.lastWorkspace)
+
+    // Clearing with null or blank removes lastWorkspace and omits from JSON
+    val clearedNull = store.updateProfileLastWorkspace("p-2", null)
+    assertNotNull(clearedNull)
+    assertNull(clearedNull!!.lastWorkspace)
+    assertFalse(clearedNull.toJson().has("lastWorkspace"))
+
+    store.updateProfileLastWorkspace("p-2", "/srv/again")
+    val clearedBlank = store.updateProfileLastWorkspace("p-2", "  ")
+    assertNotNull(clearedBlank)
+    assertNull(clearedBlank!!.lastWorkspace)
+    assertFalse(clearedBlank.toJson().has("lastWorkspace"))
+
+    // Unknown or blank profile IDs return null
+    assertNull(store.updateProfileLastWorkspace("missing", "/srv/x"))
+    assertNull(store.updateProfileLastWorkspace("  ", "/srv/x"))
+  }
 }

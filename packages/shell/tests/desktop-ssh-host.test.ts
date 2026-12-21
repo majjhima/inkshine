@@ -12,7 +12,11 @@ import {
   createInkshineHostServer,
 } from "../../host-server/src/index.ts";
 import { DesktopSshController } from "../src/desktop-ssh-controller.ts";
-import { DesktopSshStore, sha256Fingerprint } from "../src/desktop-ssh-store.ts";
+import {
+  DesktopSshStore,
+  resolveSshConnectWorkspace,
+  sha256Fingerprint,
+} from "../src/desktop-ssh-store.ts";
 import { parseSshConfig, parseSshTarget } from "../src/ssh-config-parser.ts";
 import {
   HOST_NOT_FOUND_MARKER,
@@ -786,6 +790,289 @@ Host prod-notes
       expect(outsideOutcome.client).not.toBeNull();
       expect(outsideOutcome.client?.getWorkspaceRoot()).toBeNull();
       outsideOutcome.client?.close();
+    } finally {
+      for (const s of activeHostServers) {
+        await s.stop();
+      }
+      await new Promise<void>((resolve) => sshServer.close(() => resolve()));
+    }
+  });
+
+  it("persists, preserves, and resolves lastWorkspace on SSH profiles", async () => {
+    const fakeHome = path.join(tmpBase, "home-last-ws");
+    await fs.mkdir(fakeHome, { recursive: true });
+    const store = new DesktopSshStore(
+      dirs,
+      { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
+      fakeHome,
+    );
+
+    // Legacy profiles.json without lastWorkspace loads cleanly
+    await fs.writeFile(
+      path.join(dirs.data, "ssh", "profiles.json"),
+      JSON.stringify([
+        {
+          id: "legacy-1",
+          name: "Legacy",
+          host: "legacy.local",
+          port: 22,
+          username: "alice",
+          workspace: "/srv/initial",
+          remotePlatform: "auto",
+        },
+      ]),
+      "utf8",
+    );
+    const legacy = store.findProfile("legacy-1");
+    expect(legacy?.lastWorkspace).toBeUndefined();
+    expect(resolveSshConnectWorkspace(undefined, legacy)).toBe("/srv/initial");
+    expect(resolveSshConnectWorkspace("/srv/explicit", legacy)).toBe("/srv/explicit");
+
+    // saveProfile persists lastWorkspace, preserves when omitted/blank, overrides when provided
+    const p1 = store.saveProfile({
+      id: "p-1",
+      name: "One",
+      host: "one.local",
+      port: 22,
+      username: "alice",
+      workspace: "/srv/default",
+      lastWorkspace: "  /srv/recent  ",
+      remotePlatform: "posix",
+    });
+    expect(p1.lastWorkspace).toBe("/srv/recent");
+    expect(resolveSshConnectWorkspace(undefined, p1)).toBe("/srv/recent");
+    expect(resolveSshConnectWorkspace("  ", p1)).toBe("/srv/recent");
+    expect(resolveSshConnectWorkspace("/srv/override", p1)).toBe("/srv/override");
+
+    const preservedOmitted = store.saveProfile({
+      id: "p-1",
+      name: "One Updated",
+      host: "one.local",
+      port: 22,
+      username: "alice",
+      workspace: "/srv/default",
+      remotePlatform: "posix",
+    });
+    expect(preservedOmitted.lastWorkspace).toBe("/srv/recent");
+
+    const preservedBlank = store.saveProfile({
+      id: "p-1",
+      name: "One Updated 2",
+      host: "one.local",
+      port: 22,
+      username: "alice",
+      workspace: "/srv/default",
+      lastWorkspace: "   ",
+      remotePlatform: "posix",
+    });
+    expect(preservedBlank.lastWorkspace).toBe("/srv/recent");
+
+    const replaced = store.saveProfile({
+      id: "p-1",
+      name: "One Updated 3",
+      host: "one.local",
+      port: 22,
+      username: "alice",
+      workspace: "/srv/default",
+      lastWorkspace: "/srv/replaced",
+      remotePlatform: "posix",
+    });
+    expect(replaced.lastWorkspace).toBe("/srv/replaced");
+
+    // updateProfileLastWorkspace updates in place, trims, clears on blank, and ignores unknown IDs
+    const p2 = store.saveProfile({
+      id: "p-2",
+      name: "Two",
+      host: "two.local",
+      port: 2222,
+      username: "bob",
+      remotePlatform: "auto",
+    });
+    expect(store.listProfiles().map((p) => p.id)).toEqual(["p-2", "p-1", "legacy-1"]);
+    const updatedP1 = store.updateProfileLastWorkspace("p-1", "  /srv/p1-new  ");
+    expect(updatedP1?.lastWorkspace).toBe("/srv/p1-new");
+    expect(updatedP1?.workspace).toBe("/srv/default");
+    expect(store.listProfiles().map((p) => p.id)).toEqual(["p-2", "p-1", "legacy-1"]);
+
+    const clearedP2 = store.updateProfileLastWorkspace(p2.id, "   ");
+    expect(clearedP2?.lastWorkspace).toBeUndefined();
+    expect(store.updateProfileLastWorkspace("missing-id", "/srv/x")).toBeNull();
+    expect(store.updateProfileLastWorkspace("  ", "/srv/x")).toBeNull();
+  });
+
+  it("restores lastWorkspace on reconnect without overwriting profile workspace", async () => {
+    const dirA = path.join(tmpBase, "ws-a");
+    const dirB = path.join(tmpBase, "ws-b");
+    const fakeHome = path.join(tmpBase, "home-reconnect-ws");
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.mkdir(fakeHome, { recursive: true });
+    const realDirA = await fs.realpath(dirA);
+    const realDirB = await fs.realpath(dirB);
+
+    const { pair: clientPair, parsedPub: parsedClientPub } = generateValidEd25519Pair();
+    const clientPrivPath = path.join(tmpBase, "client_reconnect_ed25519");
+    await fs.writeFile(clientPrivPath, clientPair.private, { encoding: "utf8", mode: 0o600 });
+
+    const { pair: hostPair, parsedPub: parsedHostPub } = generateValidEd25519Pair();
+    const hostFp = sha256Fingerprint(parsedHostPub.getPublicSSH());
+    const activeHostServers: Array<ReturnType<typeof createInkshineHostServer>> = [];
+
+    const sshServer = new SshServer({ hostKeys: [hostPair.private] }, (conn) => {
+      conn.on("error", () => {});
+      conn.on("authentication", (ctx) => {
+        if (ctx.method === "publickey") {
+          const clientPubBlob = parsedClientPub.getPublicSSH();
+          if (ctx.key.data.length !== clientPubBlob.length || !ctx.key.data.equals(clientPubBlob)) {
+            ctx.reject(["publickey"]);
+            return;
+          }
+          if (!ctx.signature) {
+            ctx.accept();
+            return;
+          }
+          if (ctx.blob && parsedClientPub.verify(ctx.blob, ctx.signature, ctx.key.algo)) {
+            ctx.accept();
+            return;
+          }
+        }
+        ctx.reject(["publickey"]);
+      });
+
+      conn.on("ready", () => {
+        conn.on("session", (accept) => {
+          const session = accept();
+          session.on("exec", (acceptExec) => {
+            const stream = acceptExec();
+            let tokenBuf = "";
+            let started = false;
+            let hostInstance: ReturnType<typeof createInkshineHostServer> | null = null;
+            stream.on("data", (chunk: Buffer) => {
+              if (started) return;
+              tokenBuf += chunk.toString("utf8");
+              const nl = tokenBuf.indexOf("\n");
+              if (nl < 0) return;
+              started = true;
+              const token = tokenBuf.slice(0, nl).trim();
+              hostInstance = createInkshineHostServer({
+                host: "127.0.0.1",
+                port: 0,
+                token,
+                initialWorkspaceRoot: null,
+                allowedRoots: [dirA, dirB],
+                dirs: {
+                  config: path.join(tmpBase, "reconnect-xdg-cfg"),
+                  data: path.join(tmpBase, "reconnect-xdg-data"),
+                  cache: path.join(tmpBase, "reconnect-xdg-cache"),
+                },
+              });
+              activeHostServers.push(hostInstance);
+              void hostInstance.start().then((info) => {
+                stream.write(`${JSON.stringify({ port: info.port })}\n`);
+              });
+            });
+            stream.on("end", () => {
+              void hostInstance?.stop().finally(() => {
+                try {
+                  stream.exit(0);
+                  stream.close();
+                } catch {
+                  // Ignore already-closed channel
+                }
+              });
+            });
+          });
+        });
+
+        conn.on("tcpip", (accept, reject, info) => {
+          const upstream = net.connect(info.destPort, info.destIP, () => {
+            const ch = accept();
+            ch.pipe(upstream);
+            upstream.pipe(ch);
+            ch.on("error", () => upstream.destroy());
+            upstream.on("error", () => ch.destroy());
+          });
+          upstream.on("error", () => reject());
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => sshServer.listen(0, "127.0.0.1", resolve));
+    const sshAddr = sshServer.address();
+    if (!sshAddr || typeof sshAddr === "string") {
+      throw new Error("Could not bind test SSH server");
+    }
+
+    try {
+      const store = new DesktopSshStore(
+        dirs,
+        { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
+        fakeHome,
+      );
+      const importedKey = store.importKeyFromPath(clientPrivPath);
+      const profile = store.saveProfile({
+        name: "Reconnect Box",
+        host: "127.0.0.1",
+        port: sshAddr.port,
+        username: "tester",
+        keyId: importedKey.id,
+        workspace: realDirA,
+        remotePlatform: "posix",
+      });
+      const controller = new DesktopSshController(
+        store,
+        { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
+        "linux",
+        fakeHome,
+      );
+
+      // First connection opens dirA, then switches to dirB
+      const firstOutcome = await controller.openSshHostClient({
+        request: {
+          profileId: profile.id,
+          host: profile.host,
+          port: profile.port,
+          username: profile.username,
+          keyId: profile.keyId,
+          workspace: resolveSshConnectWorkspace(undefined, profile),
+          remotePlatform: "posix",
+          trustFingerprint: hostFp,
+        },
+        onExternalEvent: () => {},
+        onConnectionLost: () => {},
+      });
+      expect(firstOutcome.client?.getWorkspaceRoot()).toBe(realDirA);
+
+      const openB = await firstOutcome.client?.invokeRpc<
+        Result<{ readonly workspaceRoot: string }, AppError>
+      >("workspaces.open", { folderPath: realDirB });
+      expect(openB?.ok).toBe(true);
+      if (openB?.ok) {
+        store.updateProfileLastWorkspace(profile.id, openB.value.workspaceRoot);
+      }
+      firstOutcome.client?.close();
+
+      // Disconnect preserves configured workspace=dirA and remembers lastWorkspace=dirB
+      const storedAfterSwitch = store.findProfile(profile.id);
+      expect(storedAfterSwitch?.workspace).toBe(realDirA);
+      expect(storedAfterSwitch?.lastWorkspace).toBe(realDirB);
+
+      // Reconnecting resolves dirB automatically
+      const secondOutcome = await controller.openSshHostClient({
+        request: {
+          profileId: profile.id,
+          host: profile.host,
+          port: profile.port,
+          username: profile.username,
+          keyId: profile.keyId,
+          workspace: resolveSshConnectWorkspace(undefined, storedAfterSwitch),
+          remotePlatform: "posix",
+        },
+        onExternalEvent: () => {},
+        onConnectionLost: () => {},
+      });
+      expect(secondOutcome.client?.getWorkspaceRoot()).toBe(realDirB);
+      secondOutcome.client?.close();
     } finally {
       for (const s of activeHostServers) {
         await s.stop();

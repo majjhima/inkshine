@@ -58,6 +58,7 @@ export const SshHostProfileSchema = v.object({
   identityFileHint: v.optional(v.string()),
   proxyJump: v.optional(v.string()),
   workspace: v.optional(v.string()),
+  lastWorkspace: v.optional(v.string()),
   remotePlatform: v.optional(SshRemotePlatformSchema, "auto"),
   lastConnectedAt: v.optional(v.number()),
 });

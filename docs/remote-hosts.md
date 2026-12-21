@@ -25,7 +25,7 @@ restrict,port-forwarding,permitopen="127.0.0.1:*",command="<escaped inkshine-hos
 
 - **`restrict` + `port-forwarding,permitopen="127.0.0.1:*"`:** Disables PTYs, X11, agent forwarding, user-rc, and arbitrary port forwards while allowing the single loopback forward Inkshine's SSH tunnel needs to reach the ephemeral `127.0.0.1:0` HTTP + SSE port opened by `inkshine-host`.
 - **Forced `command="..."` without `--workspace`:** Locks the key strictly to launching `inkshine-host` (with `--host 127.0.0.1 --port 0 --token-stdin --exit-on-stdin-eof --require-opt-in --print-ready`) and never references `$SSH_ORIGINAL_COMMAND`, preventing command injection.
-- **Automatic workspace opening:** Because the forced command starts `inkshine-host` without `--workspace`, Inkshine sends `workspaces.open` over the authenticated tunnel right after connecting whenever a profile specifies a workspace folder. If that folder is outside `remoteAllowedRoots`, the connection stays open so you can choose an allowed folder.
+- **Automatic workspace opening:** Because the forced command starts `inkshine-host` without `--workspace`, Inkshine sends `workspaces.open` over the authenticated tunnel right after connecting whenever a profile specifies a workspace folder or remembers a previously opened folder (`lastWorkspace`). If that folder is outside `remoteAllowedRoots`, the connection stays open so you can choose an allowed folder.
 - **UI copy controls:** Use **Copy authorized_keys Entry** (or toggle **View authorized_keys** / **Hide authorized_keys**) in **Host & Storage → SSH Host (Built-in Client)**, or use **Copy Raw Public Key** if you need the unrestricted public key line.
 
 ---
@@ -183,7 +183,7 @@ In Inkshine Desktop or Android, open **Host & Storage → SSH Host (Built-in Cli
 1. Ensure an OpenSSH server is running on the target host (macOS *System Settings → General → Sharing → Remote Login*, Windows *Optional Features → OpenSSH Server*, Linux `sshd`, or Termux `sshd`).
 2. Open **Host & Storage** from the status bar host badge, **Host / Remote…** in the Workspace Selector, or the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Host: Remote Connections & SSH…** on Desktop; **Host: Connection, SSH & Termux…** on Android) → **SSH Host (Built-in Client)**.
 3. Optionally **Import Key…** to import an OpenSSH private key (Android encrypts keys via Android Keystore AES-GCM; Desktop also supports your OS SSH agent and `~/.ssh` defaults) and **Import `~/.ssh/config`…** to load host aliases, ports, and `ProxyJump` bastions.
-4. Enter `user@host[:port]` (or select an imported profile), optionally specify a **Remote workspace folder** (leave blank to browse the host's configured **Allowed Remote Folders** after connecting), and click **Connect SSH**.
+4. Enter `user@host[:port]` (or select an imported profile), optionally specify a **Remote workspace folder** (leave blank to reuse the last folder opened on that host or browse the host's configured **Allowed Remote Folders** after connecting), and click **Connect SSH**. Inkshine remembers the last folder opened over SSH (`lastWorkspace`) on the profile and automatically selects it upon reconnect.
 5. On first connection to a host, verify the **SHA-256 host key fingerprint** and choose **Trust & Connect** (stored in `known_hosts`; changed host keys are blocked unless explicitly forgotten).
 6. Disconnecting or closing the window/app closes the SSH `stdin` pipe and cleanly terminates the remote `inkshine-host` process.
 

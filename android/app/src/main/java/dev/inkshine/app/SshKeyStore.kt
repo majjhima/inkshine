@@ -148,6 +148,7 @@ data class SshHostProfileRecord(
   val identityFileHint: String? = null,
   val proxyJump: String? = null,
   val workspace: String? = null,
+  val lastWorkspace: String? = null,
   val remotePlatform: String = "auto",
   val lastConnectedAt: Long? = null,
 ) {
@@ -161,6 +162,7 @@ data class SshHostProfileRecord(
     if (!identityFileHint.isNullOrBlank()) put("identityFileHint", identityFileHint)
     if (!proxyJump.isNullOrBlank()) put("proxyJump", proxyJump)
     if (!workspace.isNullOrBlank()) put("workspace", workspace)
+    if (!lastWorkspace.isNullOrBlank()) put("lastWorkspace", lastWorkspace)
     put("remotePlatform", remotePlatform.ifBlank { "auto" })
     if (lastConnectedAt != null && lastConnectedAt > 0L) put("lastConnectedAt", lastConnectedAt)
   }
@@ -182,6 +184,7 @@ data class SshHostProfileRecord(
         identityFileHint = obj.optString("identityFileHint").takeIf { it.isNotBlank() },
         proxyJump = obj.optString("proxyJump").takeIf { it.isNotBlank() },
         workspace = obj.optString("workspace").takeIf { it.isNotBlank() },
+        lastWorkspace = obj.optString("lastWorkspace").trim().takeIf { it.isNotEmpty() },
         remotePlatform = obj.optString("remotePlatform", "auto").ifBlank { "auto" },
         lastConnectedAt = obj.optLong("lastConnectedAt", 0L).takeIf { it > 0L },
       )
@@ -515,6 +518,9 @@ class SshKeyStore(
     synchronized(lock) {
       val current = loadProfilesLocked()
       val id = record.id.trim().ifEmpty { UUID.randomUUID().toString() }
+      val existing = current.firstOrNull { it.id == id }
+      val resolvedLastWorkspace = record.lastWorkspace?.trim()?.takeIf { it.isNotEmpty() }
+        ?: existing?.lastWorkspace
       val clean = record.copy(
         id = id,
         name = record.name.trim().ifEmpty { record.host.trim() },
@@ -525,11 +531,30 @@ class SshKeyStore(
         identityFileHint = record.identityFileHint?.trim()?.takeIf { it.isNotEmpty() },
         proxyJump = record.proxyJump?.trim()?.takeIf { it.isNotEmpty() },
         workspace = record.workspace?.trim()?.takeIf { it.isNotEmpty() },
+        lastWorkspace = resolvedLastWorkspace,
         remotePlatform = record.remotePlatform.ifBlank { "auto" },
       )
       val next = listOf(clean) + current.filterNot { it.id == id }
       saveProfilesLocked(next)
       return clean
+    }
+  }
+
+  fun updateProfileLastWorkspace(profileId: String, workspace: String?): SshHostProfileRecord? {
+    val cleanId = profileId.trim()
+    if (cleanId.isEmpty()) return null
+    val cleanWorkspace = workspace?.trim()?.takeIf { it.isNotEmpty() }
+    synchronized(lock) {
+      val current = loadProfilesLocked()
+      val idx = current.indexOfFirst { it.id == cleanId }
+      if (idx < 0) return null
+      val existing = current[idx]
+      if (existing.lastWorkspace == cleanWorkspace) return existing
+      val updated = existing.copy(lastWorkspace = cleanWorkspace)
+      val next = current.toMutableList()
+      next[idx] = updated
+      saveProfilesLocked(next)
+      return updated
     }
   }
 

@@ -7,6 +7,7 @@ import {
   HotExitTabSchema,
   ReviewCommentSchema,
   SshAgentStatusSchema,
+  SshHostProfileSchema,
   SshKeyInfoSchema,
   SshReconnectRequestSchema,
   err,
@@ -251,5 +252,48 @@ describe("@inkshine/contracts", () => {
       }).success,
     ).toBe(true);
     expect(v.safeParse(SshReconnectRequestSchema, { passphrase: 123 }).success).toBe(false);
+  });
+
+  it("validates SshHostProfileSchema with and without lastWorkspace", () => {
+    const legacyProfile = {
+      id: "prof-1",
+      name: "Dev Box",
+      host: "dev.internal",
+      port: 22,
+      username: "alice",
+    };
+    const parsedLegacy = v.safeParse(SshHostProfileSchema, legacyProfile);
+    expect(parsedLegacy.success).toBe(true);
+    if (parsedLegacy.success) {
+      expect(parsedLegacy.output.lastWorkspace).toBeUndefined();
+      expect(parsedLegacy.output.remotePlatform).toBe("auto");
+    }
+
+    const withBoth = v.safeParse(SshHostProfileSchema, {
+      ...legacyProfile,
+      workspace: "/srv/initial",
+      lastWorkspace: "/srv/recent",
+    });
+    expect(withBoth.success).toBe(true);
+    if (withBoth.success) {
+      expect(withBoth.output.workspace).toBe("/srv/initial");
+      expect(withBoth.output.lastWorkspace).toBe("/srv/recent");
+    }
+
+    const withLastOnly = v.safeParse(SshHostProfileSchema, {
+      ...legacyProfile,
+      lastWorkspace: "/srv/only-last",
+    });
+    expect(withLastOnly.success).toBe(true);
+    if (withLastOnly.success) {
+      expect(withLastOnly.output.lastWorkspace).toBe("/srv/only-last");
+    }
+
+    expect(
+      v.safeParse(SshHostProfileSchema, {
+        ...legacyProfile,
+        lastWorkspace: 123,
+      }).success,
+    ).toBe(false);
   });
 });

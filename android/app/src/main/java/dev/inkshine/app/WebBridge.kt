@@ -451,6 +451,7 @@ class WebBridge(
             identityFileHint = profileObj.optString("identityFileHint").takeIf { it.isNotBlank() },
             proxyJump = profileObj.optString("proxyJump").takeIf { it.isNotBlank() },
             workspace = profileObj.optString("workspace").takeIf { it.isNotBlank() },
+            lastWorkspace = profileObj.optString("lastWorkspace").trim().takeIf { it.isNotEmpty() },
             remotePlatform = profileObj.optString("remotePlatform", "auto"),
           ),
         )
@@ -793,7 +794,7 @@ class WebBridge(
           httpBackend = null
           sshDisconnectIntentional = true
           sshDisconnectReason = "intentional"
-          lastSshWorkspace = null
+          lastSshWorkspace = prev?.getWorkspaceRoot()?.trim()?.takeIf { it.isNotEmpty() } ?: lastSshWorkspace
           prev
         }
         prevBackend?.close()
@@ -819,10 +820,22 @@ class WebBridge(
             result is JSONObject &&
             result.optBoolean("ok")
           ) {
-            val openedRoot = http?.getWorkspaceRoot()?.takeIf { it.isNotBlank() }
-              ?: result.optJSONObject("value")?.optString("workspaceRoot")?.takeIf { it.isNotBlank() }
+            val openedRoot = result.optJSONObject("value")?.optString("workspaceRoot")?.trim()?.takeIf { it.isNotEmpty() }
+              ?: http?.getWorkspaceRoot()?.trim()?.takeIf { it.isNotEmpty() }
             if (openedRoot != null) {
-              lastSshWorkspace = openedRoot
+              synchronized(sshStateLock) {
+                lastSshWorkspace = openedRoot
+                lastSshConnectParams = lastSshConnectParams?.copy(workspace = openedRoot)
+              }
+              val activeProfileId = synchronized(configLock) {
+                connectionConfig = connectionConfig.copy(sshLastWorkspace = openedRoot)
+                storage.saveConnectionConfig(connectionConfig)
+                lastSshProfileId?.trim()?.takeIf { it.isNotEmpty() }
+                  ?: connectionConfig.sshProfileId.trim().takeIf { it.isNotEmpty() }
+              }
+              if (activeProfileId != null) {
+                sshKeyStore.updateProfileLastWorkspace(activeProfileId, openedRoot)
+              }
             }
           }
           result
@@ -967,6 +980,12 @@ class WebBridge(
       ?: connectionConfig.sshProfileId.takeIf { it.isNotBlank() }
       ?: return null
     val profile = sshKeyStore.findProfile(profileId) ?: return null
+    val cfg = synchronized(configLock) { connectionConfig }
+    val rememberedConn = if (profileId == cfg.sshProfileId) {
+      cfg.sshLastWorkspace.trim().takeIf { it.isNotEmpty() }
+    } else {
+      null
+    }
     return SshConnectParams(
       host = profile.host,
       port = profile.port,
@@ -975,7 +994,12 @@ class WebBridge(
       proxyJump = profile.proxyJump,
       passphrase = null,
       password = null,
-      workspace = lastSshWorkspace ?: profile.workspace,
+      workspace = SshReconnectPolicy.resolveEffectiveWorkspace(
+        explicitWorkspace = lastSshWorkspace,
+        profileLastWorkspace = profile.lastWorkspace,
+        profileWorkspace = profile.workspace,
+        rememberedConnWorkspace = rememberedConn,
+      ),
       remotePlatform = profile.remotePlatform,
       trustFingerprint = null,
     )
@@ -1059,13 +1083,37 @@ class WebBridge(
     val rawUser = req.optString("username", existingProfile?.username ?: "").trim()
     val rawKeyId = req.optString("keyId", existingProfile?.keyId ?: "").trim().takeIf { it.isNotEmpty() }
     val rawProxyJump = req.optString("proxyJump", existingProfile?.proxyJump ?: "").trim().takeIf { it.isNotEmpty() }
-    val rawWorkspace = req.optString("workspace", existingProfile?.workspace ?: "").trim().takeIf { it.isNotEmpty() }
+    val explicitWorkspace = req.optString("workspace", "").trim().takeIf { it.isNotEmpty() }
     val rawPlatform = req.optString("remotePlatform", existingProfile?.remotePlatform ?: "auto")
     val passphrase = req.optString("passphrase", "").takeIf { it.isNotEmpty() }
     val password = req.optString("password", "").takeIf { it.isNotEmpty() }
     val trustFingerprint = req.optString("trustFingerprint", "").trim().takeIf { it.isNotEmpty() }
     val shouldSaveProfile = req.optBoolean("saveProfile", profileId != null)
     val profileName = req.optString("name", existingProfile?.name ?: rawHost).trim()
+
+    val displayTarget = buildString {
+      if (rawUser.isNotEmpty()) append(rawUser).append('@')
+      append(rawHost)
+      if (rawPort != 22 && !rawHost.contains(':')) append(':').append(rawPort)
+    }
+
+    val prevConfig = synchronized(configLock) { connectionConfig }
+    val matchesPrevTarget = SshReconnectPolicy.matchesRememberedSshTarget(
+      profileId = profileId,
+      displayTarget = displayTarget,
+      config = prevConfig,
+    )
+    val rememberedConnWorkspace = SshReconnectPolicy.resolveRememberedConnectionWorkspace(
+      profileId = profileId,
+      displayTarget = displayTarget,
+      config = prevConfig,
+    )
+    val effectiveWorkspace = SshReconnectPolicy.resolveEffectiveWorkspace(
+      explicitWorkspace = explicitWorkspace,
+      profileLastWorkspace = existingProfile?.lastWorkspace,
+      profileWorkspace = existingProfile?.workspace,
+      rememberedConnWorkspace = rememberedConnWorkspace,
+    )
 
     val connectParams = SshConnectParams(
       host = rawHost,
@@ -1075,16 +1123,10 @@ class WebBridge(
       proxyJump = rawProxyJump,
       passphrase = passphrase,
       password = password,
-      workspace = rawWorkspace,
+      workspace = effectiveWorkspace,
       remotePlatform = rawPlatform,
       trustFingerprint = trustFingerprint,
     )
-
-    val displayTarget = buildString {
-      if (rawUser.isNotEmpty()) append(rawUser).append('@')
-      append(rawHost)
-      if (rawPort != 22 && !rawHost.contains(':')) append(':').append(rawPort)
-    }
 
     if (rawKeyId != null && passphrase == null && !sshKeyAgent.isUnlocked(rawKeyId)) {
       val keyMeta = sshKeyStore.findKey(rawKeyId)
@@ -1123,8 +1165,13 @@ class WebBridge(
     val previousBackend = synchronized(sshStateLock) {
       val prev = httpBackend
       if (prev != null) {
-        lastSshWorkspace = prev.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: lastSshWorkspace
+        if (matchesPrevTarget) {
+          lastSshWorkspace = prev.getWorkspaceRoot()?.trim()?.takeIf { it.isNotEmpty() } ?: lastSshWorkspace
+        }
         httpBackend = null
+      }
+      if (!matchesPrevTarget) {
+        lastSshWorkspace = effectiveWorkspace
       }
       sshDisconnectIntentional = false
       if (rawHost.isNotEmpty()) {
@@ -1132,7 +1179,7 @@ class WebBridge(
           passphrase = null,
           password = null,
           trustFingerprint = null,
-          workspace = rawWorkspace,
+          workspace = effectiveWorkspace,
         )
       }
       if (profileId != null) {
@@ -1141,12 +1188,15 @@ class WebBridge(
       prev
     }
     previousBackend?.close()
-    connectionConfig = connectionConfig.copy(
-      mode = "ssh",
-      sshProfileId = profileId ?: "",
-      sshTarget = displayTarget,
-    )
-    storage.saveConnectionConfig(connectionConfig)
+    synchronized(configLock) {
+      connectionConfig = connectionConfig.copy(
+        mode = "ssh",
+        sshProfileId = profileId ?: "",
+        sshTarget = displayTarget,
+        sshLastWorkspace = if (matchesPrevTarget) prevConfig.sshLastWorkspace else "",
+      )
+      storage.saveConnectionConfig(connectionConfig)
+    }
     connectionStatus = "connecting"
     connectionDetail = "Connecting via SSH to $displayTarget…"
     emitConnectionState()
@@ -1221,12 +1271,13 @@ class WebBridge(
         )
       }
 
+      val openedWorkspace = backend.getWorkspaceRoot()?.trim()?.takeIf { it.isNotEmpty() } ?: effectiveWorkspace
       var savedProfileId = profileId
       if (shouldSaveProfile || existingProfile != null) {
         val profileWorkspace = if (!shouldSaveProfile && existingProfile != null) {
           existingProfile.workspace
         } else {
-          rawWorkspace
+          explicitWorkspace
         }
         val saved = sshKeyStore.saveProfile(
           SshHostProfileRecord(
@@ -1239,6 +1290,7 @@ class WebBridge(
             identityFileHint = existingProfile?.identityFileHint,
             proxyJump = rawProxyJump,
             workspace = profileWorkspace,
+            lastWorkspace = openedWorkspace ?: existingProfile?.lastWorkspace,
             remotePlatform = rawPlatform,
             lastConnectedAt = System.currentTimeMillis(),
           ),
@@ -1260,7 +1312,7 @@ class WebBridge(
           sshDisconnectIntentional = false
           sshDisconnectReason = null
           lastSshProfileId = savedProfileId
-          lastSshWorkspace = backend.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: rawWorkspace
+          lastSshWorkspace = openedWorkspace
           lastSshConnectParams = SshConnectParams(
             host = outcome.effectiveHost.ifEmpty { rawHost },
             port = outcome.effectivePort,
@@ -1269,7 +1321,7 @@ class WebBridge(
             proxyJump = rawProxyJump,
             passphrase = null,
             password = null,
-            workspace = lastSshWorkspace,
+            workspace = openedWorkspace,
             remotePlatform = rawPlatform,
             trustFingerprint = null,
           )
@@ -1288,12 +1340,15 @@ class WebBridge(
           },
         )
       }
-      connectionConfig = connectionConfig.copy(
-        mode = "ssh",
-        sshProfileId = savedProfileId ?: "",
-        sshTarget = resolvedTarget,
-      )
-      storage.saveConnectionConfig(connectionConfig)
+      synchronized(configLock) {
+        connectionConfig = connectionConfig.copy(
+          mode = "ssh",
+          sshProfileId = savedProfileId ?: "",
+          sshTarget = resolvedTarget,
+          sshLastWorkspace = openedWorkspace ?: "",
+        )
+        storage.saveConnectionConfig(connectionConfig)
+      }
       connectionStatus = "connected"
       connectionDetail = null
       val state = buildConnectionStateJson()

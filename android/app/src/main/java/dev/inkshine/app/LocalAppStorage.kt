@@ -21,6 +21,7 @@ data class StoredConnectionConfig(
   val termuxPort: Int,
   val sshProfileId: String = "",
   val sshTarget: String = "",
+  val sshLastWorkspace: String = "",
   val sshAgentTtlMinutes: Int = SshKeyAgent.DEFAULT_TTL_MINUTES,
   val sshAgentLockOnScreenOff: Boolean = false,
 )
@@ -252,6 +253,7 @@ class LocalAppStorage(
         termuxPort = obj.optInt("termuxPort", 48731),
         sshProfileId = obj.optString("sshProfileId", ""),
         sshTarget = obj.optString("sshTarget", ""),
+        sshLastWorkspace = obj.optString("sshLastWorkspace", ""),
         sshAgentTtlMinutes = obj.optInt("sshAgentTtlMinutes", SshKeyAgent.DEFAULT_TTL_MINUTES)
           .coerceIn(SshKeyAgent.MIN_TTL_MINUTES, SshKeyAgent.MAX_TTL_MINUTES),
         sshAgentLockOnScreenOff = obj.optBoolean("sshAgentLockOnScreenOff", false),
@@ -276,6 +278,7 @@ class LocalAppStorage(
       put("termuxPort", config.termuxPort)
       put("sshProfileId", config.sshProfileId)
       put("sshTarget", config.sshTarget)
+      put("sshLastWorkspace", config.sshLastWorkspace)
       put(
         "sshAgentTtlMinutes",
         config.sshAgentTtlMinutes.coerceIn(SshKeyAgent.MIN_TTL_MINUTES, SshKeyAgent.MAX_TTL_MINUTES),

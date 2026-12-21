@@ -46,7 +46,7 @@ import {
 } from "@inkshine/workspace-fs";
 import { syncDesktopIntegration } from "./desktop-integration.ts";
 import { DesktopSshController } from "./desktop-ssh-controller.ts";
-import { DesktopSshStore } from "./desktop-ssh-store.ts";
+import { DesktopSshStore, resolveSshConnectWorkspace } from "./desktop-ssh-store.ts";
 import type { ElectronBrowserWindow, ElectronModule } from "./electron-types.ts";
 import { HttpHostClient, normalizeRemoteHttpUrl } from "./http-host-client.ts";
 import { type CliOpenMessage, getControlSocketPath, startControlServer } from "./ipc-socket.ts";
@@ -231,6 +231,7 @@ function resolveDesktopReconnectRequest(managed: ManagedWindow): SshConnectReque
   if (!profileId) return null;
   const profile = sshStore.findProfile(profileId);
   if (!profile) return null;
+  const rememberedWorkspace = resolveSshConnectWorkspace(undefined, profile);
   return {
     profileId: profile.id,
     name: profile.name,
@@ -239,7 +240,7 @@ function resolveDesktopReconnectRequest(managed: ManagedWindow): SshConnectReque
     username: profile.username,
     ...(profile.keyId ? { keyId: profile.keyId } : {}),
     ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
-    ...(profile.workspace ? { workspace: profile.workspace } : {}),
+    ...(rememberedWorkspace ? { workspace: rememberedWorkspace } : {}),
     remotePlatform: profile.remotePlatform,
   };
 }
@@ -1191,6 +1192,17 @@ function registerIpcHandlers(): void {
         managed.workspaceRoot = opened.value.workspaceRoot;
         managed.windowKey = `remote-${opened.value.windowKey}`;
         managed.initialFiles = [];
+        if (managed.connectionMode === "ssh" && opened.value.workspaceRoot.trim()) {
+          if (managed.sshProfileId) {
+            sshStore.updateProfileLastWorkspace(managed.sshProfileId, opened.value.workspaceRoot);
+          }
+          if (managed.lastSshConnectRequest) {
+            managed.lastSshConnectRequest = {
+              ...managed.lastSshConnectRequest,
+              workspace: opened.value.workspaceRoot,
+            };
+          }
+        }
         managed.browserWindow.setTitle(
           `Inkshine — ${remotePathBasename(opened.value.workspaceRoot)} (${managed.connectionMode.toUpperCase()})`,
         );
@@ -1550,6 +1562,8 @@ function registerIpcHandlers(): void {
   ) {
     const req = (rawRequest ?? {}) as SshConnectRequest;
     const existingProfile = req.profileId ? sshStore.findProfile(req.profileId) : null;
+    const explicitWorkspace = req.workspace?.trim() || undefined;
+    const effectiveWorkspace = resolveSshConnectWorkspace(explicitWorkspace, existingProfile);
     const mergedReq: SshConnectRequest = {
       ...req,
       host: req.host?.trim() || existingProfile?.host || "",
@@ -1557,7 +1571,7 @@ function registerIpcHandlers(): void {
       username: req.username?.trim() || existingProfile?.username,
       keyId: req.keyId ?? existingProfile?.keyId,
       proxyJump: req.proxyJump?.trim() || existingProfile?.proxyJump,
-      workspace: req.workspace?.trim() || existingProfile?.workspace,
+      workspace: effectiveWorkspace,
       remotePlatform: req.remotePlatform ?? existingProfile?.remotePlatform ?? "auto",
     };
 
@@ -1611,12 +1625,17 @@ function registerIpcHandlers(): void {
       : displayTarget;
 
     if (outcome.client) {
+      const connectedRoot =
+        outcome.client.getWorkspaceRoot()?.trim() ||
+        mergedReq.workspace?.trim() ||
+        (options?.isReconnect ? managed.workspaceRoot : null) ||
+        null;
       let savedProfileId = mergedReq.profileId;
       if (mergedReq.saveProfile || existingProfile) {
         const profileWorkspace =
-          options?.isReconnect || (mergedReq.saveProfile === false && existingProfile)
+          options?.isReconnect || (!req.saveProfile && existingProfile)
             ? existingProfile?.workspace
-            : mergedReq.workspace;
+            : explicitWorkspace;
         const saved = sshStore.saveProfile({
           ...(existingProfile?.id || mergedReq.profileId
             ? { id: existingProfile?.id ?? mergedReq.profileId }
@@ -1629,6 +1648,7 @@ function registerIpcHandlers(): void {
           identityFileHint: existingProfile?.identityFileHint,
           proxyJump: mergedReq.proxyJump,
           workspace: profileWorkspace,
+          lastWorkspace: connectedRoot ?? existingProfile?.lastWorkspace,
           remotePlatform: mergedReq.remotePlatform ?? "auto",
           lastConnectedAt: Date.now(),
         });
@@ -1640,10 +1660,6 @@ function registerIpcHandlers(): void {
       }
       managed.watcher.close();
       managed.remoteClient = outcome.client;
-      const connectedRoot =
-        outcome.client.getWorkspaceRoot() ??
-        mergedReq.workspace ??
-        (options?.isReconnect ? managed.workspaceRoot : null);
       managed.workspaceRoot = connectedRoot;
       managed.windowKey = `ssh-${windowKeyFor(managed.workspaceRoot)}`;
       managed.sshTarget = resolvedTarget;
