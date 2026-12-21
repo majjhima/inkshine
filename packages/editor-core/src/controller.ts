@@ -333,6 +333,50 @@ export function detectRawLineEnding(content: string): RawLineEndingState {
   return "mixed";
 }
 
+/**
+ * Detects the effective line-ending state directly from a CodeMirror Text without copying
+ * the full document string. Matches detectRawLineEnding(doc.sliceString(0, doc.length, lineBreak))
+ * for editor states.
+ */
+export function detectDocumentLineEnding(doc: Text, lineBreak: LineEnding): RawLineEndingState {
+  if (doc.lines === 1) {
+    const text = doc.line(1).text;
+    return text.includes("\r") || text.includes("\n") ? "mixed" : "none";
+  }
+
+  if (lineBreak === "\r\n") {
+    const lines = doc.iterLines();
+    for (let it = lines.next(); !it.done; it = lines.next()) {
+      const text = it.value;
+      if (text.includes("\r") || text.includes("\n")) return "mixed";
+    }
+    return "\r\n";
+  }
+
+  let allPureLf = true;
+  let allPureCrlf = true;
+  let lineNo = 0;
+  const lastLine = doc.lines;
+  const lines = doc.iterLines();
+  for (let it = lines.next(); !it.done; it = lines.next()) {
+    lineNo += 1;
+    const text = it.value;
+    if (text.includes("\n")) return "mixed";
+    const crIdx = text.indexOf("\r");
+    if (crIdx === -1) {
+      if (lineNo < lastLine) allPureCrlf = false;
+    } else {
+      allPureLf = false;
+      if (lineNo === lastLine || crIdx !== text.length - 1) return "mixed";
+    }
+    if (!allPureLf && !allPureCrlf) return "mixed";
+  }
+
+  if (allPureLf) return "\n";
+  if (allPureCrlf) return "\r\n";
+  return "mixed";
+}
+
 export function resolveLineEndingFor(
   content: string,
   defaultLineEnding: LineEnding = "\n",

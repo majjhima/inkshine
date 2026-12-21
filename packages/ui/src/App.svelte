@@ -30,6 +30,7 @@
     buildEnsureTrailingNewlineTransaction,
     buildNormalizeLineEndingsTransaction,
     createManagedEditorState,
+    detectDocumentLineEnding,
     detectRawLineEnding,
     getStateLineEnding,
     jumpToLine,
@@ -67,6 +68,7 @@
   import WorkspaceSelector from "./components/WorkspaceSelector.svelte";
   import { createAndroidHostBridgeIfPresent } from "./lib/android-bridge.ts";
   import { createBrowserDemoBridge } from "./lib/demo-bridge.ts";
+  import { describeLineEndingStatus } from "./lib/line-ending-status.ts";
   import {
     EMPTY_NAV_HISTORY,
     findHeadingLineInText,
@@ -91,6 +93,7 @@
     doc: Text;
     dirty: boolean;
     lineEnding: LineEnding;
+    rawLineEnding: RawLineEndingState;
     savedLineEnding: RawLineEndingState;
     lineEndingNormalized: boolean;
     mode: EditorMode;
@@ -331,6 +334,18 @@
 
   const activeTab = $derived(tabs.find((t) => samePath(t.filePath, activePath)) ?? null);
   const activeTextTab = $derived(activeTab?.kind === "text" ? activeTab : null);
+  const activeLineEndingStatus = $derived(
+    activeTextTab
+      ? describeLineEndingStatus({
+          rawLineEnding: activeTextTab.rawLineEnding,
+          activeLineEnding: activeTextTab.lineEnding,
+          systemDefaultLineEnding: defaultLineEnding,
+        })
+      : null,
+  );
+  const showLineEndingStatus = $derived(
+    activeLineEndingStatus !== null && (!isCompact || activeLineEndingStatus.isWarning),
+  );
   const sshEditLocked = $derived(
     connectionState.mode === "ssh" &&
       connectionState.status !== "connected" &&
@@ -1376,6 +1391,14 @@
           target.managed = { ...target.managed, state: editorView.state };
         }
         target.doc = nextDoc;
+        if (
+          target.rawLineEnding === "mixed" ||
+          target.rawLineEnding === "none" ||
+          (target.savedLineEnding === "mixed" && !target.lineEndingNormalized) ||
+          nextDoc.lines === 1
+        ) {
+          target.rawLineEnding = detectDocumentLineEnding(nextDoc, target.lineEnding);
+        }
         // Exact comparison against savedDoc and line-ending state ensures undoing all edits clears dirty
         target.dirty = computeTabDirty(target, nextDoc);
         if (suppressAutoSchedule === 0) {
@@ -1405,10 +1428,12 @@
     const nextSavedLineEnding = detectRawLineEnding(content);
     if (isActive && editorView) {
       const prevSavedDoc = tab.savedDoc;
+      const prevRawLineEnding = tab.rawLineEnding;
       const prevSavedLineEnding = tab.savedLineEnding;
       const prevNormalized = tab.lineEndingNormalized;
       // Set first: the reload's own doc change compares against it, so it never looks dirty
       tab.savedDoc = textOf(content, defaultLineEnding, preferred);
+      tab.rawLineEnding = nextSavedLineEnding;
       tab.savedLineEnding = nextSavedLineEnding;
       tab.lineEndingNormalized = false;
       if (applyExternalReload(editorView, content, defaultLineEnding, preferred)) {
@@ -1420,6 +1445,7 @@
         return true;
       }
       tab.savedDoc = prevSavedDoc;
+      tab.rawLineEnding = prevRawLineEnding;
       tab.savedLineEnding = prevSavedLineEnding;
       tab.lineEndingNormalized = prevNormalized;
     }
@@ -1448,6 +1474,7 @@
     tab.managed = nextManaged;
     tab.savedDoc = tab.doc = nextManaged.state.doc;
     tab.lineEnding = getStateLineEnding(nextManaged.state);
+    tab.rawLineEnding = nextSavedLineEnding;
     tab.savedLineEnding = nextSavedLineEnding;
     tab.lineEndingNormalized = false;
     tab.dirty = false;
@@ -1588,9 +1615,12 @@
     const savedDoc = hasDirtyOverride
       ? textOf(diskContent, defaultLineEnding, preferredLineEnding)
       : managed.state.doc;
+    const initialRawLineEnding = hasDirtyOverride
+      ? detectRawLineEnding(initialDoc)
+      : savedLineEnding;
     const lineEndingNormalized =
       hasDirtyOverride &&
-      ((savedLineEnding === "mixed" && detectRawLineEnding(initialDoc) !== "mixed") ||
+      ((savedLineEnding === "mixed" && initialRawLineEnding !== "mixed") ||
         (savedLineEnding === "none" && initialDoc === diskContent) ||
         ((savedLineEnding === "\n" || savedLineEnding === "\r\n") &&
           activeLineEnding !== savedLineEnding));
@@ -1610,6 +1640,7 @@
       doc: managed.state.doc,
       dirty: false,
       lineEnding: activeLineEnding,
+      rawLineEnding: initialRawLineEnding,
       savedLineEnding,
       lineEndingNormalized,
       mode: tabMode,
@@ -1735,6 +1766,7 @@
         const nextState = currentState.update(eolSpec).state;
         tab.managed = { ...tab.managed, state: nextState };
         tab.doc = nextState.doc;
+        tab.rawLineEnding = detectDocumentLineEnding(nextState.doc, tab.lineEnding);
         tab.dirty = computeTabDirty(tab, tab.doc);
       }
     }
@@ -1745,7 +1777,13 @@
     if (res.ok) {
       tab.savedHash = res.value.hash;
       tab.savedDoc = doc;
-      tab.savedLineEnding = doc.length === 0 ? "none" : detectRawLineEnding(writtenText);
+      const writtenRawLineEnding: RawLineEndingState =
+        doc.length === 0 ? "none" : detectRawLineEnding(writtenText);
+      tab.savedLineEnding = writtenRawLineEnding;
+      tab.rawLineEnding =
+        tab.doc === doc && tab.lineEnding === savedEnding
+          ? writtenRawLineEnding
+          : detectDocumentLineEnding(tab.doc, tab.lineEnding);
       if (tab.lineEnding === savedEnding) {
         tab.lineEndingNormalized = false;
       }
@@ -1911,7 +1949,9 @@
       if (snapRes.value.content === tabText(tab, tab.doc)) {
         tab.savedHash = snapRes.value.hash;
         tab.savedDoc = tab.doc;
-        tab.savedLineEnding = detectRawLineEnding(snapRes.value.content);
+        const diskLineEnding = detectRawLineEnding(snapRes.value.content);
+        tab.savedLineEnding = diskLineEnding;
+        tab.rawLineEnding = diskLineEnding;
         tab.lineEndingNormalized = false;
         tab.dirty = false;
         tab.conflictDiskContent = null;
@@ -2046,6 +2086,7 @@
       tab.cursorOffset = head;
     }
     tab.lineEnding = target;
+    tab.rawLineEnding = tab.doc.lines > 1 ? target : "none";
     tab.lineEndingNormalized = true;
     tab.dirty = computeTabDirty(tab, tab.doc);
     void rememberFileLineEnding(tab.filePath, target);
@@ -2216,6 +2257,7 @@
             open.managed = nextManaged;
             open.doc = nextManaged.state.doc;
             open.lineEnding = getStateLineEnding(nextManaged.state);
+            open.rawLineEnding = detectDocumentLineEnding(nextManaged.state.doc, open.lineEnding);
             if (!open.dirty) open.savedDoc = nextManaged.state.doc;
             const head = nextManaged.state.selection.main.head;
             const lineInfo = nextManaged.state.doc.lineAt(head);
@@ -3902,7 +3944,7 @@
         >
           + Comment
         </button>
-        {#if !isCompact || Boolean(hostBridge.connection)}
+        {#if !isCompact || Boolean(hostBridge.connection) || showLineEndingStatus}
           <span class="status-sep">·</span>
         {/if}
       {/if}
@@ -3928,39 +3970,44 @@
                   : "Remote"}
         </button>
       {/if}
+      {#if hostBridge.connection && (!isCompact || showLineEndingStatus)}
+        <span class="status-sep">·</span>
+      {:else if !isCompact &&
+        settings.remoteHostEnabled &&
+        (hostBridge.windowControls.platform === "linux" ||
+          hostBridge.windowControls.platform === "darwin" ||
+          hostBridge.windowControls.platform === "win32")}
+        <button
+          type="button"
+          class="status-btn status-host"
+          title="SSH Remote Host access is enabled (click to disable)"
+          onclick={() =>
+            void updateSettings({ remoteHostEnabled: false }).then(() =>
+              flashStatus("SSH remote host disabled"),
+            )}
+        >
+          SSH: On
+        </button>
+        <span class="status-sep">·</span>
+      {/if}
+      {#if showLineEndingStatus && activeLineEndingStatus}
+        <button
+          type="button"
+          class="status-btn"
+          class:status-line-ending-warn={activeLineEndingStatus.isWarning}
+          data-testid="status-line-ending"
+          data-warning={activeLineEndingStatus.isWarning ? "true" : "false"}
+          title={activeLineEndingStatus.tooltip}
+          aria-label={activeLineEndingStatus.ariaLabel}
+          onclick={() => normalizeActiveLineEnding(activeLineEndingStatus.targetOnClick)}
+        >
+          {#if activeLineEndingStatus.isWarning}⚠ {/if}{activeLineEndingStatus.label}
+        </button>
+        {#if !isCompact}
+          <span class="status-sep">·</span>
+        {/if}
+      {/if}
       {#if !isCompact}
-        {#if hostBridge.connection}
-          <span class="status-sep">·</span>
-        {:else if settings.remoteHostEnabled &&
-          (hostBridge.windowControls.platform === "linux" ||
-            hostBridge.windowControls.platform === "darwin" ||
-            hostBridge.windowControls.platform === "win32")}
-          <button
-            type="button"
-            class="status-btn status-host"
-            title="SSH Remote Host access is enabled (click to disable)"
-            onclick={() =>
-              void updateSettings({ remoteHostEnabled: false }).then(() =>
-                flashStatus("SSH remote host disabled"),
-              )}
-          >
-            SSH: On
-          </button>
-          <span class="status-sep">·</span>
-        {/if}
-        {#if activeTextTab}
-          <button
-            type="button"
-            class="status-btn"
-            title={`Line endings: ${activeTextTab.lineEnding === "\r\n" ? "Windows (CRLF)" : "Linux (LF)"} — click to normalize to ${activeTextTab.lineEnding === "\r\n" ? "Linux (LF)" : "Windows (CRLF)"}`}
-            aria-label={`Line endings ${activeTextTab.lineEnding === "\r\n" ? "CRLF" : "LF"}. Click to normalize to ${activeTextTab.lineEnding === "\r\n" ? "LF" : "CRLF"}`}
-            onclick={() =>
-              normalizeActiveLineEnding(activeTextTab.lineEnding === "\r\n" ? "\n" : "\r\n")}
-          >
-            {activeTextTab.lineEnding === "\r\n" ? "CRLF" : "LF"}
-          </button>
-          <span class="status-sep">·</span>
-        {/if}
         <button
           type="button"
           class="status-btn"
@@ -3979,6 +4026,7 @@
         </button>
       {/if}
       {#if !isCompact ||
+        showLineEndingStatus ||
         Boolean(hostBridge.connection) ||
         Boolean(activeTextTab?.dirty) ||
         Boolean(activeTextTab && workspaceRoot && hostBridge.reviewStore)}
@@ -4723,6 +4771,21 @@
   }
   .status-btn:hover {
     color: var(--ink-fg);
+  }
+  .status-btn.status-line-ending-warn {
+    color: var(--ink-yellow, var(--ink-accent));
+    background: color-mix(in srgb, var(--ink-yellow, var(--ink-accent)) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ink-yellow, var(--ink-accent)) 45%, transparent);
+    border-radius: 4px;
+    padding: 0 6px;
+    line-height: 1.45;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .status-btn.status-line-ending-warn:hover {
+    color: var(--ink-yellow, var(--ink-accent));
+    background: color-mix(in srgb, var(--ink-yellow, var(--ink-accent)) 24%, transparent);
+    border-color: var(--ink-yellow, var(--ink-accent));
   }
   .file-comment-bar {
     padding: 8px 12px;

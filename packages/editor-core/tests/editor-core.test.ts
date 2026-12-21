@@ -5,8 +5,10 @@ import { describe, expect, it } from "vitest";
 import {
   buildEnsureTrailingNewlineTransaction,
   buildExternalReloadTransaction,
+  buildNormalizeLineEndingsTransaction,
   computeTableGridTemplate,
   createManagedEditorState,
+  detectDocumentLineEnding,
   detectFrontmatterRange,
   detectRawLineEnding,
   editorIndentTab,
@@ -359,6 +361,81 @@ describe("@inkshine/editor-core line-ending detection and normalization", () => 
     expect(detectRawLineEnding("a\r\nb\rc")).toBe("mixed");
     expect(detectRawLineEnding("a\r\r\nb")).toBe("mixed");
     expect(detectRawLineEnding("\r")).toBe("mixed");
+  });
+
+  it("detects document line endings without copying full text", () => {
+    // none
+    expect(detectDocumentLineEnding(Text.of([""]), "\n")).toBe("none");
+    expect(detectDocumentLineEnding(Text.of([""]), "\r\n")).toBe("none");
+    expect(detectDocumentLineEnding(Text.of(["hello"]), "\n")).toBe("none");
+    expect(detectDocumentLineEnding(Text.of(["hello"]), "\r\n")).toBe("none");
+
+    // pure LF
+    expect(detectDocumentLineEnding(Text.of(["a", "b", ""]), "\n")).toBe("\n");
+    expect(detectDocumentLineEnding(Text.of(["", ""]), "\n")).toBe("\n");
+
+    // pure CRLF (native separator and LF-split with trailing CR per non-last line)
+    expect(detectDocumentLineEnding(Text.of(["a", "b", ""]), "\r\n")).toBe("\r\n");
+    expect(detectDocumentLineEnding(Text.of(["", ""]), "\r\n")).toBe("\r\n");
+    expect(detectDocumentLineEnding(Text.of(["a\r", "b"]), "\n")).toBe("\r\n");
+    expect(detectDocumentLineEnding(Text.of(["a\r", "b\r", ""]), "\n")).toBe("\r\n");
+    expect(detectDocumentLineEnding(Text.of(["\r", ""]), "\n")).toBe("\r\n");
+
+    // mixed LF+CRLF
+    expect(detectDocumentLineEnding(Text.of(["a\r", "b", "c"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a", "b\r", "c"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a\r", "b\r"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a\r\r", "b"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a\nb", "c"]), "\r\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a\rb", "c"]), "\r\n")).toBe("mixed");
+
+    // bare CR
+    expect(detectDocumentLineEnding(Text.of(["a\rb", "c"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a", "b\rc"]), "\n")).toBe("mixed");
+
+    // single-line bare CR
+    expect(detectDocumentLineEnding(Text.of(["a\rb"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["a\rb"]), "\r\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["\r"]), "\n")).toBe("mixed");
+    expect(detectDocumentLineEnding(Text.of(["\r"]), "\r\n")).toBe("mixed");
+  });
+
+  it("reports clean LF or CRLF via detectDocumentLineEnding after buildNormalizeLineEndingsTransaction", async () => {
+    const cases = ["a\r\nb\nc\r\n", "a\rb\n", "a\r\r\nb", "a\rb", "a\nb\r"];
+    for (const raw of cases) {
+      const managed = await createManagedEditorState({
+        filePath: "mixed.txt",
+        doc: raw,
+        mode: "raw",
+        vimEnabled: false,
+        themeMode: "dark",
+      });
+      expect(detectDocumentLineEnding(managed.state.doc, getStateLineEnding(managed.state))).toBe(
+        "mixed",
+      );
+
+      for (const target of ["\n", "\r\n"] as const) {
+        const next = managed.state.update(
+          buildNormalizeLineEndingsTransaction(managed.state, managed, target),
+        ).state;
+        expect(detectDocumentLineEnding(next.doc, getStateLineEnding(next))).toBe(target);
+      }
+    }
+
+    const single = await createManagedEditorState({
+      filePath: "single.txt",
+      doc: "hello",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+    for (const target of ["\n", "\r\n"] as const) {
+      const next = single.state.update(
+        buildNormalizeLineEndingsTransaction(single.state, single, target),
+      ).state;
+      expect(getStateLineEnding(next)).toBe(target);
+      expect(detectDocumentLineEnding(next.doc, getStateLineEnding(next))).toBe("none");
+    }
   });
 
   it("normalizes LF <-> CRLF, preserves cursor, and converts pasted text via clipboardInputFilter", async () => {
