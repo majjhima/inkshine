@@ -7,6 +7,7 @@ import com.jcraft.jsch.KeyPair
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -94,6 +95,8 @@ data class SshKeyMetadata(
   val encrypted: Boolean,
   val fingerprint: String?,
   val createdAt: Long,
+  val biometricEnabled: Boolean = false,
+  val publicKey: String? = null,
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("id", id)
@@ -102,6 +105,8 @@ data class SshKeyMetadata(
     put("encrypted", encrypted)
     if (fingerprint != null) put("fingerprint", fingerprint)
     put("createdAt", createdAt)
+    put("biometricEnabled", biometricEnabled)
+    if (!publicKey.isNullOrBlank()) put("publicKey", publicKey)
   }
 
   companion object {
@@ -116,6 +121,8 @@ data class SshKeyMetadata(
         encrypted = obj.optBoolean("encrypted", false),
         fingerprint = obj.optString("fingerprint").takeIf { it.isNotEmpty() },
         createdAt = obj.optLong("createdAt", 0L),
+        biometricEnabled = obj.optBoolean("biometricEnabled", false),
+        publicKey = obj.optString("publicKey").takeIf { it.isNotBlank() },
       )
     }
   }
@@ -175,7 +182,15 @@ data class SshHostProfileRecord(
 class SshKeyStore(
   baseDir: File,
   private val cipher: KeyByteCipher = AndroidKeyStoreCipher(),
+  private val biometricCipher: BiometricKeyCipher? = null,
 ) {
+  private class ZeroableByteArrayOutputStream : ByteArrayOutputStream() {
+    fun zero() {
+      buf.fill(0)
+      reset()
+    }
+  }
+
   private val sshDir = File(baseDir, "ssh")
   private val keysDir = File(sshDir, "keys")
   private val keysMetaFile = File(sshDir, "keys.json")
@@ -239,6 +254,7 @@ class SshKeyStore(
           pair.fingerPrint
         }
       }.getOrNull()
+      val publicKey = extractPublicKeyLine(pair, cleanName)
 
       val id = UUID.randomUUID().toString()
       val encryptedBlob = cipher.encrypt(rawBytes)
@@ -252,6 +268,7 @@ class SshKeyStore(
           encrypted = encrypted,
           fingerprint = fingerprint,
           createdAt = System.currentTimeMillis(),
+          publicKey = publicKey,
         )
         val next = listOf(created) + loadKeysLocked()
         saveKeysLocked(next)
@@ -262,10 +279,185 @@ class SshKeyStore(
     }
   }
 
+  fun isBiometricAvailable(): Boolean = biometricCipher?.isAvailable() == true
+
+  fun hasStandardKeyBlob(keyId: String): Boolean = synchronized(lock) {
+    resolveKeyFile(keyId)?.isFile == true
+  }
+
+  fun hasBiometricKeyBlob(keyId: String): Boolean = synchronized(lock) {
+    resolveBiometricKeyFile(keyId)?.isFile == true
+  }
+
+  fun enableBiometricUnlock(keyId: String, unlockedOpenSshBytes: ByteArray): SshKeyMetadata {
+    val bioCipher = biometricCipher
+    if (bioCipher == null || !bioCipher.isAvailable()) {
+      throw IllegalStateException("Biometric or device credential unlock is not available.")
+    }
+    if (unlockedOpenSshBytes.isEmpty()) {
+      throw IllegalArgumentException("Unlocked SSH private key bytes are required.")
+    }
+    val bioFile = resolveBiometricKeyFile(keyId)
+      ?: throw IllegalArgumentException("Invalid SSH key ID.")
+    synchronized(lock) {
+      if (loadKeysLocked().none { it.id == keyId }) {
+        throw IllegalArgumentException("SSH key not found.")
+      }
+    }
+    // Encrypt before mutating disk or metadata so auth-required errors leave state untouched.
+    val sealedBio = bioCipher.encrypt(unlockedOpenSshBytes)
+    synchronized(lock) {
+      val current = loadKeysLocked()
+      val idx = current.indexOfFirst { it.id == keyId }
+      if (idx < 0) {
+        throw IllegalArgumentException("SSH key not found.")
+      }
+      keysDir.mkdirs()
+      writeAtomicBytes(bioFile, sealedBio)
+      val updated = current[idx].copy(biometricEnabled = true)
+      val next = current.toMutableList()
+      next[idx] = updated
+      saveKeysLocked(next)
+      return updated
+    }
+  }
+
+  fun loadBiometricPrivateKeyBytes(keyId: String): ByteArray? {
+    val bioCipher = biometricCipher ?: return null
+    val sealed = synchronized(lock) {
+      val bioFile = resolveBiometricKeyFile(keyId) ?: return null
+      if (!bioFile.isFile) return null
+      bioFile.readBytes()
+    }
+    return bioCipher.decrypt(sealed)
+  }
+
+  fun disableBiometricUnlock(keyId: String): SshKeyMetadata? {
+    synchronized(lock) {
+      val bioFile = resolveBiometricKeyFile(keyId) ?: return null
+      if (bioFile.exists()) {
+        bioFile.delete()
+      }
+      val current = loadKeysLocked()
+      val idx = current.indexOfFirst { it.id == keyId }
+      if (idx < 0) return null
+      val updated = current[idx].copy(biometricEnabled = false)
+      val next = current.toMutableList()
+      next[idx] = updated
+      saveKeysLocked(next)
+      return updated
+    }
+  }
+
+  fun generateEd25519Key(
+    name: String,
+    passphraseBytes: ByteArray? = null,
+    enableBiometric: Boolean = false,
+  ): SshKeyMetadata {
+    val cleanName = name.trim().ifEmpty { "inkshine-android" }
+    val hasPassphrase = passphraseBytes != null && passphraseBytes.isNotEmpty()
+    val bioCipher = biometricCipher
+    if (enableBiometric && (bioCipher == null || !bioCipher.isAvailable())) {
+      throw IllegalStateException("Biometric or device credential unlock is not available.")
+    }
+
+    SshCryptoProvider.ensureRegistered()
+    val pair = KeyPair.genKeyPair(JSch(), KeyPair.ED25519)
+    val unlockedOut = ZeroableByteArrayOutputStream()
+    val encOut = ZeroableByteArrayOutputStream()
+    var unlockedBytes: ByteArray? = null
+    var encBytes: ByteArray? = null
+    var passCopy: ByteArray? = null
+
+    try {
+      val publicKey = extractPublicKeyLine(pair, cleanName)
+      val fingerprint = runCatching {
+        val blob = pair.publicKeyBlob
+        if (blob != null && blob.isNotEmpty()) {
+          sha256Fingerprint(blob)
+        } else {
+          pair.fingerPrint
+        }
+      }.getOrNull()
+
+      var sealedBio: ByteArray? = null
+      var sealedEnc: ByteArray? = null
+
+      if (enableBiometric) {
+        // Export unencrypted OpenSSH bytes before passphrase encryption and wrap via biometric cipher
+        // prior to writing any files so auth-required failures leave zero orphan blobs on disk.
+        pair.writeOpenSSHv1PrivateKey(unlockedOut, null)
+        unlockedBytes = unlockedOut.toByteArray()
+        sealedBio = bioCipher!!.encrypt(unlockedBytes)
+      }
+
+      if (hasPassphrase) {
+        passCopy = passphraseBytes!!.copyOf()
+        pair.writeOpenSSHv1PrivateKey(encOut, passCopy)
+        encBytes = encOut.toByteArray()
+        sealedEnc = cipher.encrypt(encBytes)
+      } else if (!enableBiometric) {
+        pair.writeOpenSSHv1PrivateKey(unlockedOut, null)
+        unlockedBytes = unlockedOut.toByteArray()
+        sealedEnc = cipher.encrypt(unlockedBytes)
+      }
+
+      val id = UUID.randomUUID().toString()
+      val encrypted = hasPassphrase || enableBiometric
+      synchronized(lock) {
+        keysDir.mkdirs()
+        if (sealedEnc != null) {
+          writeAtomicBytes(File(keysDir, "$id.enc"), sealedEnc)
+        }
+        if (sealedBio != null) {
+          writeAtomicBytes(File(keysDir, "$id.bio"), sealedBio)
+        }
+        val created = SshKeyMetadata(
+          id = id,
+          name = cleanName,
+          keyType = "ed25519",
+          encrypted = encrypted,
+          fingerprint = fingerprint,
+          createdAt = System.currentTimeMillis(),
+          biometricEnabled = enableBiometric,
+          publicKey = publicKey,
+        )
+        val next = listOf(created) + loadKeysLocked()
+        saveKeysLocked(next)
+        return created
+      }
+    } finally {
+      unlockedBytes?.fill(0)
+      encBytes?.fill(0)
+      passCopy?.fill(0)
+      unlockedOut.zero()
+      encOut.zero()
+      pair.dispose()
+    }
+  }
+
+  private fun extractPublicKeyLine(pair: KeyPair, comment: String): String? {
+    return runCatching {
+      val blob = pair.publicKeyBlob
+      if (blob == null || blob.isEmpty()) return null
+      val pubOut = ByteArrayOutputStream()
+      pair.writePublicKey(pubOut, comment)
+      String(pubOut.toByteArray(), Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+    }.getOrNull()
+  }
+
   private fun resolveKeyFile(keyId: String): File? {
     if (!KEY_ID_REGEX.matches(keyId)) return null
     val canonicalDir = keysDir.canonicalFile
     val target = File(keysDir, "$keyId.enc").canonicalFile
+    if (target.parentFile != canonicalDir) return null
+    return target
+  }
+
+  private fun resolveBiometricKeyFile(keyId: String): File? {
+    if (!KEY_ID_REGEX.matches(keyId)) return null
+    val canonicalDir = keysDir.canonicalFile
+    val target = File(keysDir, "$keyId.bio").canonicalFile
     if (target.parentFile != canonicalDir) return null
     return target
   }
@@ -282,7 +474,9 @@ class SshKeyStore(
   fun deleteKey(keyId: String) {
     synchronized(lock) {
       val blobFile = resolveKeyFile(keyId) ?: return
+      val bioFile = resolveBiometricKeyFile(keyId)
       blobFile.delete()
+      bioFile?.delete()
       val next = loadKeysLocked().filterNot { it.id == keyId }
       saveKeysLocked(next)
       // Clear key references on profiles using the deleted key

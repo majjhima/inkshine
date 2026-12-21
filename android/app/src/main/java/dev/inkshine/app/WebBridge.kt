@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
 
 class WebBridge(
   private val context: Context,
@@ -34,6 +35,7 @@ class WebBridge(
     suspend fun pickSshKeyFile(): PickedFileData?
     suspend fun pickSshConfigFile(): PickedFileData?
     suspend fun requestTermuxPermission(): Boolean
+    suspend fun authenticateBiometric(title: String, subtitle: String): Boolean
     fun openExternalUrl(url: String)
     fun closeActivity()
     fun updateSystemBars(isLight: Boolean, surfaceColorHex: String)
@@ -41,6 +43,7 @@ class WebBridge(
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val configLock = Any()
+  private val biometricPromptRequiredKeys = Collections.synchronizedSet(mutableSetOf<String>())
   @Volatile private var destroyed = false
 
   @Volatile private var connectionConfig: StoredConnectionConfig = storage.loadConnectionConfig()
@@ -146,6 +149,84 @@ class WebBridge(
     httpBackend?.close()
     httpBackend = null
     scope.cancel()
+  }
+
+  fun onScreenOff() {
+    if (sshKeyAgent.onScreenOff() > 0) {
+      sshKeyStore.listKeys()
+        .filter { it.biometricEnabled }
+        .forEach { biometricPromptRequiredKeys.add(it.id) }
+    }
+  }
+
+  private fun agentStatusJson(): JSONObject =
+    sshKeyAgent.statusJson(biometricAvailable = sshKeyStore.isBiometricAvailable())
+
+  private fun enrichKeyJson(meta: SshKeyMetadata): JSONObject {
+    val obj = meta.toJson()
+    val until = sshKeyAgent.unlockedUntil(meta.id)
+    obj.put("unlocked", until != null)
+    if (until != null && until < Long.MAX_VALUE) {
+      obj.put("unlockedUntil", until)
+    }
+    return obj
+  }
+
+  private suspend fun unlockKeyViaBiometric(keyId: String): Pair<Boolean, String?> {
+    val meta = sshKeyStore.findKey(keyId) ?: return false to null
+    if (!meta.biometricEnabled || !sshKeyStore.hasBiometricKeyBlob(keyId)) {
+      return false to null
+    }
+    if (!sshKeyStore.isBiometricAvailable()) {
+      return false to "Biometric or device credential unlock is not available."
+    }
+
+    var prompted = false
+    if (biometricPromptRequiredKeys.contains(keyId)) {
+      prompted = true
+      val authed = hostCallbacks.authenticateBiometric(
+        "Unlock SSH key",
+        "Authenticate to unlock '${meta.name}'",
+      )
+      if (!authed) {
+        return false to "Biometric authentication canceled."
+      }
+    }
+
+    var bioBytes: ByteArray? = null
+    return try {
+      bioBytes = try {
+        sshKeyStore.loadBiometricPrivateKeyBytes(keyId)
+      } catch (_: BiometricAuthRequiredException) {
+        if (prompted) {
+          return false to "Biometric authentication required to unlock '${meta.name}'."
+        }
+        val authed = hostCallbacks.authenticateBiometric(
+          "Unlock SSH key",
+          "Authenticate to unlock '${meta.name}'",
+        )
+        if (!authed) {
+          return false to "Biometric authentication canceled."
+        }
+        sshKeyStore.loadBiometricPrivateKeyBytes(keyId)
+      }
+      val unlockedBytes = bioBytes
+        ?: return false to "Biometric SSH key data is missing for '${meta.name}'."
+      val unlocked = sshKeyAgent.unlock(keyId, meta.name, unlockedBytes, null)
+      if (!unlocked) {
+        return false to "Failed to load biometric SSH key '${meta.name}'."
+      }
+      biometricPromptRequiredKeys.remove(keyId)
+      true to null
+    } catch (_: BiometricAuthRequiredException) {
+      false to "Biometric authentication required to unlock '${meta.name}'."
+    } catch (_: BiometricKeyInvalidatedException) {
+      sshKeyStore.disableBiometricUnlock(keyId)
+      biometricPromptRequiredKeys.remove(keyId)
+      false to "Biometric credentials changed. Unlock with passphrase to re-enable biometric unlock."
+    } finally {
+      bioBytes?.fill(0)
+    }
   }
 
   private fun activeBackend(): HostBackend {
@@ -322,13 +403,7 @@ class WebBridge(
       "connection.listSshKeys" -> {
         val arr = JSONArray()
         sshKeyStore.listKeys().forEach { key ->
-          val obj = key.toJson()
-          val until = sshKeyAgent.unlockedUntil(key.id)
-          obj.put("unlocked", until != null)
-          if (until != null && until < Long.MAX_VALUE) {
-            obj.put("unlockedUntil", until)
-          }
-          arr.put(obj)
+          arr.put(enrichKeyJson(key))
         }
         RpcResults.ok(arr)
       }
@@ -336,22 +411,205 @@ class WebBridge(
         val picked = hostCallbacks.pickSshKeyFile() ?: return RpcResults.ok(null)
         try {
           val meta = sshKeyStore.importPrivateKey(picked.name, picked.bytes)
-          RpcResults.ok(meta.toJson())
+          RpcResults.ok(enrichKeyJson(meta))
         } catch (ex: Exception) {
           RpcResults.validationError(ex.message ?: "Unsupported or invalid SSH private key")
         } finally {
           picked.bytes.fill(0)
         }
       }
+      "connection.generateSshKey" -> {
+        val reqObj = params.optJSONObject("request") ?: params
+        val cleanName = reqObj.optString("name", "").trim().ifEmpty { "inkshine-android" }
+        val enableBiometric = reqObj.optBoolean("enableBiometric", false)
+        val passphraseBytes = reqObj.optString("passphrase", "")
+          .takeIf { it.isNotEmpty() }
+          ?.toByteArray(Charsets.UTF_8)
+        try {
+          if (enableBiometric && !sshKeyStore.isBiometricAvailable()) {
+            return RpcResults.validationError(
+              "Biometric or device credential unlock is not available on this device.",
+            )
+          }
+          val meta = try {
+            sshKeyStore.generateEd25519Key(cleanName, passphraseBytes, enableBiometric)
+          } catch (_: BiometricAuthRequiredException) {
+            val authed = hostCallbacks.authenticateBiometric(
+              "Protect SSH key",
+              "Authenticate to protect '$cleanName' with device security",
+            )
+            if (!authed) {
+              return RpcResults.validationError("Biometric authentication canceled.")
+            }
+            try {
+              sshKeyStore.generateEd25519Key(cleanName, passphraseBytes, enableBiometric)
+            } catch (ex: Exception) {
+              return RpcResults.validationError(ex.message ?: "Failed to generate SSH key.")
+            }
+          } catch (_: BiometricKeyInvalidatedException) {
+            val authed = hostCallbacks.authenticateBiometric(
+              "Protect SSH key",
+              "Authenticate to protect '$cleanName' with device security",
+            )
+            if (!authed) {
+              return RpcResults.validationError("Biometric authentication canceled.")
+            }
+            try {
+              sshKeyStore.generateEd25519Key(cleanName, passphraseBytes, enableBiometric)
+            } catch (ex: Exception) {
+              return RpcResults.validationError(ex.message ?: "Failed to generate SSH key.")
+            }
+          } catch (ex: Exception) {
+            return RpcResults.validationError(ex.message ?: "Failed to generate SSH key.")
+          }
+
+          var bioKeyBytes: ByteArray? = null
+          var stdKeyBytes: ByteArray? = null
+          try {
+            if (enableBiometric) {
+              var unlocked = false
+              bioKeyBytes = runCatching {
+                sshKeyStore.loadBiometricPrivateKeyBytes(meta.id)
+              }.getOrNull()
+              if (bioKeyBytes != null) {
+                unlocked = sshKeyAgent.unlock(meta.id, meta.name, bioKeyBytes, null)
+              }
+              if (!unlocked && passphraseBytes != null && sshKeyStore.hasStandardKeyBlob(meta.id)) {
+                stdKeyBytes = runCatching { sshKeyStore.loadPrivateKeyBytes(meta.id) }.getOrNull()
+                if (stdKeyBytes != null) {
+                  sshKeyAgent.unlock(meta.id, meta.name, stdKeyBytes, passphraseBytes)
+                }
+              }
+            } else if (passphraseBytes != null) {
+              stdKeyBytes = runCatching { sshKeyStore.loadPrivateKeyBytes(meta.id) }.getOrNull()
+              if (stdKeyBytes != null) {
+                sshKeyAgent.unlock(meta.id, meta.name, stdKeyBytes, passphraseBytes)
+              }
+            }
+          } finally {
+            bioKeyBytes?.fill(0)
+            stdKeyBytes?.fill(0)
+          }
+
+          biometricPromptRequiredKeys.remove(meta.id)
+          RpcResults.ok(enrichKeyJson(meta))
+        } finally {
+          passphraseBytes?.fill(0)
+        }
+      }
+      "connection.enableSshKeyBiometric" -> {
+        val reqObj = params.optJSONObject("request") ?: params
+        val keyId = reqObj.optString("keyId").trim()
+        if (keyId.isEmpty()) {
+          return RpcResults.validationError("SSH key ID is required")
+        }
+        val meta = sshKeyStore.findKey(keyId) ?: return RpcResults.notFound(keyId)
+        if (!sshKeyStore.isBiometricAvailable()) {
+          return RpcResults.validationError(
+            "Biometric or device credential unlock is not available on this device.",
+          )
+        }
+        val passphraseBytes = reqObj.optString("passphrase", "")
+          .takeIf { it.isNotEmpty() }
+          ?.toByteArray(Charsets.UTF_8)
+        var rawKeyBytes: ByteArray? = null
+        var unlockedBytes: ByteArray? = null
+        try {
+          unlockedBytes = sshKeyAgent.exportUnlockedOpenSshPrivateKey(keyId)
+          if (unlockedBytes == null) {
+            if (!sshKeyStore.hasStandardKeyBlob(keyId)) {
+              return RpcResults.validationError(
+                "Unlock SSH key '${meta.name}' before enabling biometric unlock.",
+              )
+            }
+            rawKeyBytes = runCatching { sshKeyStore.loadPrivateKeyBytes(keyId) }.getOrNull()
+              ?: return RpcResults.notFound(keyId)
+            val unlocked = sshKeyAgent.unlock(keyId, meta.name, rawKeyBytes, passphraseBytes)
+            if (!unlocked) {
+              val msg = if (meta.encrypted && passphraseBytes == null) {
+                "Passphrase required to unlock SSH key '${meta.name}'."
+              } else {
+                "Invalid passphrase or unsupported SSH key '${meta.name}'."
+              }
+              return RpcResults.validationError(msg)
+            }
+            unlockedBytes = sshKeyAgent.exportUnlockedOpenSshPrivateKey(keyId)
+              ?: return RpcResults.validationError(
+                "Could not export unlocked SSH key '${meta.name}' for biometric protection.",
+              )
+          }
+
+          val updated = try {
+            sshKeyStore.enableBiometricUnlock(keyId, unlockedBytes)
+          } catch (_: BiometricAuthRequiredException) {
+            val authed = hostCallbacks.authenticateBiometric(
+              "Enable biometric unlock",
+              "Authenticate to protect '${meta.name}' with device security",
+            )
+            if (!authed) {
+              return RpcResults.validationError("Biometric authentication canceled.")
+            }
+            try {
+              sshKeyStore.enableBiometricUnlock(keyId, unlockedBytes)
+            } catch (ex: Exception) {
+              return RpcResults.validationError(
+                ex.message ?: "Failed to enable biometric unlock.",
+              )
+            }
+          } catch (_: BiometricKeyInvalidatedException) {
+            val authed = hostCallbacks.authenticateBiometric(
+              "Enable biometric unlock",
+              "Authenticate to protect '${meta.name}' with device security",
+            )
+            if (!authed) {
+              return RpcResults.validationError("Biometric authentication canceled.")
+            }
+            try {
+              sshKeyStore.enableBiometricUnlock(keyId, unlockedBytes)
+            } catch (ex: Exception) {
+              return RpcResults.validationError(
+                ex.message ?: "Failed to enable biometric unlock.",
+              )
+            }
+          } catch (ex: Exception) {
+            return RpcResults.validationError(
+              ex.message ?: "Failed to enable biometric unlock.",
+            )
+          }
+          biometricPromptRequiredKeys.remove(keyId)
+          RpcResults.ok(enrichKeyJson(updated))
+        } finally {
+          unlockedBytes?.fill(0)
+          rawKeyBytes?.fill(0)
+          passphraseBytes?.fill(0)
+        }
+      }
+      "connection.disableSshKeyBiometric" -> {
+        val keyId = params.optString("keyId").trim()
+        if (keyId.isEmpty()) {
+          return RpcResults.validationError("SSH key ID is required")
+        }
+        sshKeyStore.findKey(keyId) ?: return RpcResults.notFound(keyId)
+        if (!sshKeyStore.hasStandardKeyBlob(keyId)) {
+          return RpcResults.validationError(
+            "This key is protected only by biometric/device lock. Delete the key instead of disabling biometric unlock.",
+          )
+        }
+        val updated = sshKeyStore.disableBiometricUnlock(keyId)
+          ?: return RpcResults.notFound(keyId)
+        biometricPromptRequiredKeys.remove(keyId)
+        RpcResults.ok(enrichKeyJson(updated))
+      }
       "connection.deleteSshKey" -> {
         val keyId = params.optString("keyId").trim()
         if (keyId.isNotEmpty()) {
+          biometricPromptRequiredKeys.remove(keyId)
           sshKeyAgent.lockKey(keyId)
           sshKeyStore.deleteKey(keyId)
         }
         RpcResults.ok(null)
       }
-      "connection.getSshAgentStatus" -> RpcResults.ok(sshKeyAgent.statusJson())
+      "connection.getSshAgentStatus" -> RpcResults.ok(agentStatusJson())
       "connection.setSshAgentConfig" -> {
         val cfgObj = params.optJSONObject("config") ?: params
         val ttl = if (cfgObj.has("ttlMinutes") && !cfgObj.isNull("ttlMinutes")) {
@@ -372,7 +630,7 @@ class WebBridge(
           )
           storage.saveConnectionConfig(connectionConfig)
         }
-        RpcResults.ok(sshKeyAgent.statusJson())
+        RpcResults.ok(agentStatusJson())
       }
       "connection.unlockSshKey" -> {
         val reqObj = params.optJSONObject("request") ?: params
@@ -381,9 +639,32 @@ class WebBridge(
           return RpcResults.validationError("SSH key ID is required")
         }
         val meta = sshKeyStore.findKey(keyId) ?: return RpcResults.notFound(keyId)
+        val passphraseRaw = reqObj.optString("passphrase", "")
+        if (sshKeyAgent.isUnlocked(keyId) && passphraseRaw.isEmpty()) {
+          return RpcResults.ok(agentStatusJson())
+        }
+        if (!sshKeyAgent.isUnlocked(keyId) && passphraseRaw.isEmpty() && meta.biometricEnabled) {
+          val (ok, errMsg) = unlockKeyViaBiometric(keyId)
+          if (ok) {
+            return RpcResults.ok(agentStatusJson())
+          }
+          if (!sshKeyStore.hasStandardKeyBlob(keyId)) {
+            return RpcResults.validationError(
+              errMsg ?: "Biometric authentication is required to unlock '${meta.name}'.",
+            )
+          }
+          if (errMsg != null) {
+            return RpcResults.validationError(errMsg)
+          }
+        }
+        if (!sshKeyStore.hasStandardKeyBlob(keyId)) {
+          return RpcResults.validationError(
+            "SSH key '${meta.name}' is protected by biometric/device lock only.",
+          )
+        }
         val rawKeyBytes = runCatching { sshKeyStore.loadPrivateKeyBytes(keyId) }.getOrNull()
           ?: return RpcResults.notFound(keyId)
-        val passphraseBytes = reqObj.optString("passphrase", "")
+        val passphraseBytes = passphraseRaw
           .takeIf { it.isNotEmpty() }
           ?.toByteArray(Charsets.UTF_8)
         try {
@@ -396,7 +677,8 @@ class WebBridge(
             }
             RpcResults.validationError(msg)
           } else {
-            RpcResults.ok(sshKeyAgent.statusJson())
+            biometricPromptRequiredKeys.remove(keyId)
+            RpcResults.ok(agentStatusJson())
           }
         } finally {
           rawKeyBytes.fill(0)
@@ -405,12 +687,18 @@ class WebBridge(
       }
       "connection.lockSshKey" -> {
         val keyId = params.optString("keyId").trim()
-        if (keyId.isNotEmpty()) sshKeyAgent.lockKey(keyId)
-        RpcResults.ok(sshKeyAgent.statusJson())
+        if (keyId.isNotEmpty()) {
+          sshKeyAgent.lockKey(keyId)
+          biometricPromptRequiredKeys.add(keyId)
+        }
+        RpcResults.ok(agentStatusJson())
       }
       "connection.lockAllSshKeys" -> {
         sshKeyAgent.lockAll()
-        RpcResults.ok(sshKeyAgent.statusJson())
+        sshKeyStore.listKeys()
+          .filter { it.biometricEnabled }
+          .forEach { biometricPromptRequiredKeys.add(it.id) }
+        RpcResults.ok(agentStatusJson())
       }
       "connection.importSshConfig" -> {
         val picked = hostCallbacks.pickSshConfigFile()
@@ -556,7 +844,7 @@ class WebBridge(
     }
   }
 
-  private fun connectSshInternal(req: JSONObject): JSONObject {
+  private suspend fun connectSshInternal(req: JSONObject): JSONObject {
     val profileId = req.optString("profileId").trim().takeIf { it.isNotEmpty() }
     val existingProfile = profileId?.let { sshKeyStore.findProfile(it) }
 
@@ -594,6 +882,40 @@ class WebBridge(
       if (rawUser.isNotEmpty()) append(rawUser).append('@')
       append(rawHost)
       if (rawPort != 22 && !rawHost.contains(':')) append(':').append(rawPort)
+    }
+
+    if (rawKeyId != null && passphrase == null && !sshKeyAgent.isUnlocked(rawKeyId)) {
+      val keyMeta = sshKeyStore.findKey(rawKeyId)
+      if (keyMeta?.biometricEnabled == true) {
+        val (bioOk, bioErr) = unlockKeyViaBiometric(rawKeyId)
+        if (!bioOk) {
+          val state = buildConnectionStateJson()
+          val hasStd = sshKeyStore.hasStandardKeyBlob(rawKeyId)
+          val errText = bioErr ?: "Biometric authentication canceled."
+          return RpcResults.ok(
+            JSONObject().apply {
+              put("state", state)
+              put("connected", false)
+              if (hasStd && bioErr != null) {
+                put("passphraseRequired", true)
+              }
+              put("errorMessage", errText)
+            },
+          )
+        }
+      } else if (keyMeta != null && !sshKeyStore.hasStandardKeyBlob(rawKeyId)) {
+        val state = buildConnectionStateJson()
+        return RpcResults.ok(
+          JSONObject().apply {
+            put("state", state)
+            put("connected", false)
+            put(
+              "errorMessage",
+              "SSH key '${keyMeta.name}' is no longer available via biometric unlock. Delete and re-create or re-import the key.",
+            )
+          },
+        )
+      }
     }
 
     httpBackend?.close()

@@ -23,6 +23,7 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -58,6 +59,7 @@ class MainActivity : AppCompatActivity() {
   private var pendingFilePick: CompletableDeferred<String?>? = null
   private var pendingBytesPick: CompletableDeferred<WebBridge.PickedFileData?>? = null
   private var pendingTermuxPermission: CompletableDeferred<Boolean>? = null
+  private var pendingBiometricAuth: CompletableDeferred<Boolean>? = null
 
   private val openTreeLauncher = registerForActivityResult(
     ActivityResultContracts.OpenDocumentTree(),
@@ -134,7 +136,8 @@ class MainActivity : AppCompatActivity() {
     storage = LocalAppStorage(baseDir, AndroidKeyStoreCipher("inkshine_remote_token_wrap_v1"))
     safBackend = SafWorkspaceBackend(applicationContext, storage)
     val termuxController = TermuxController(applicationContext)
-    sshKeyStore = SshKeyStore(baseDir)
+    val biometricCipher = AndroidBiometricKeyCipher(applicationContext)
+    sshKeyStore = SshKeyStore(baseDir, biometricCipher = biometricCipher)
     val initialConnConfig = storage.loadConnectionConfig()
     sshKeyAgent = SshKeyAgent(
       initialTtlMinutes = initialConnConfig.sshAgentTtlMinutes,
@@ -145,7 +148,11 @@ class MainActivity : AppCompatActivity() {
     val receiver = object : BroadcastReceiver() {
       override fun onReceive(context: Context?, intent: Intent?) {
         if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-          sshKeyAgent.onScreenOff()
+          if (::webBridge.isInitialized) {
+            webBridge.onScreenOff()
+          } else {
+            sshKeyAgent.onScreenOff()
+          }
         }
       }
     }
@@ -221,6 +228,50 @@ class MainActivity : AppCompatActivity() {
           pendingTermuxPermission?.complete(false)
           pendingTermuxPermission = deferred
           runOnUiThread { termuxPermLauncher.launch(TermuxController.PERMISSION_RUN_COMMAND) }
+          return deferred.await()
+        }
+
+        override suspend fun authenticateBiometric(title: String, subtitle: String): Boolean {
+          val deferred = CompletableDeferred<Boolean>()
+          runOnUiThread {
+            pendingBiometricAuth?.complete(false)
+            pendingBiometricAuth = deferred
+            if (isFinishing || isDestroyed) {
+              pendingBiometricAuth = null
+              deferred.complete(false)
+              return@runOnUiThread
+            }
+            try {
+              val prompt = BiometricPrompt(
+                this@MainActivity,
+                ContextCompat.getMainExecutor(this@MainActivity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                  override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    if (pendingBiometricAuth === deferred) pendingBiometricAuth = null
+                    deferred.complete(true)
+                  }
+
+                  override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (pendingBiometricAuth === deferred) pendingBiometricAuth = null
+                    deferred.complete(false)
+                  }
+
+                  override fun onAuthenticationFailed() {
+                    // Keep the prompt open so the user can retry.
+                  }
+                },
+              )
+              val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setAllowedAuthenticators(AndroidBiometricKeyCipher.allowedAuthenticators())
+                .build()
+              prompt.authenticate(promptInfo)
+            } catch (_: Exception) {
+              if (pendingBiometricAuth === deferred) pendingBiometricAuth = null
+              deferred.complete(false)
+            }
+          }
           return deferred.await()
         }
 
@@ -394,6 +445,8 @@ class MainActivity : AppCompatActivity() {
     if (receiver != null) {
       runCatching { unregisterReceiver(receiver) }
     }
+    pendingBiometricAuth?.complete(false)
+    pendingBiometricAuth = null
     webBridge.destroy()
     webView.destroy()
     super.onDestroy()

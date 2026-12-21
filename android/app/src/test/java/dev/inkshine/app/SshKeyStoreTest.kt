@@ -26,6 +26,32 @@ class SshKeyStoreTest {
       ByteArray(ciphertext.size) { i -> (ciphertext[i].toInt() xor 0x5A).toByte() }
   }
 
+  private class TestBiometricCipher(
+    var available: Boolean = true,
+    var throwAuthRequiredOnEncrypt: Boolean = false,
+    var throwAuthRequiredOnDecrypt: Boolean = false,
+    var throwInvalidatedOnDecrypt: Boolean = false,
+  ) : BiometricKeyCipher {
+    override fun isAvailable(): Boolean = available
+
+    override fun encrypt(plain: ByteArray): ByteArray {
+      if (throwAuthRequiredOnEncrypt) {
+        throw BiometricAuthRequiredException("auth required for encrypt")
+      }
+      return ByteArray(plain.size) { i -> (plain[i].toInt() xor 0xA5).toByte() }
+    }
+
+    override fun decrypt(ciphertext: ByteArray): ByteArray {
+      if (throwAuthRequiredOnDecrypt) {
+        throw BiometricAuthRequiredException("auth required for decrypt")
+      }
+      if (throwInvalidatedOnDecrypt) {
+        throw BiometricKeyInvalidatedException("key invalidated")
+      }
+      return ByteArray(ciphertext.size) { i -> (ciphertext[i].toInt() xor 0xA5).toByte() }
+    }
+  }
+
   @Before
   fun setUp() {
     SshCryptoProvider.ensureRegistered()
@@ -51,7 +77,10 @@ class SshKeyStoreTest {
     val edMeta = store.importPrivateKey("id_ed25519", edBytes)
     assertEquals("ed25519", edMeta.keyType)
     assertFalse(edMeta.encrypted)
+    assertFalse(edMeta.biometricEnabled)
     assertTrue(edMeta.fingerprint?.startsWith("SHA256:") == true)
+    assertTrue(edMeta.publicKey?.startsWith("ssh-ed25519 ") == true)
+    assertTrue(edMeta.publicKey?.endsWith("id_ed25519") == true)
 
     // Stored key file is encrypted via cipher and metadata file contains zero private key material
     val encFile = File(tempDir, "ssh/keys/${edMeta.id}.enc")
@@ -141,6 +170,250 @@ class SshKeyStoreTest {
       assertNull("Expected null for invalid keyId '$badId'", store.loadPrivateKeyBytes(badId))
       store.deleteKey(badId)
       assertTrue("Sentinel outside keysDir must remain untouched for '$badId'", sentinel.isFile)
+    }
+  }
+
+  @Test
+  fun `generateEd25519Key supports biometric-only passphrase-plus-biometric plain-passphrase and plain modes`() {
+    val bioCipher = TestBiometricCipher(available = true)
+    val store = SshKeyStore(tempDir, TestXorCipher(), biometricCipher = bioCipher)
+    assertTrue(store.isBiometricAvailable())
+
+    // 1. Biometric-only: ONLY .bio written, NO .enc!
+    val bioOnly = store.generateEd25519Key("bio-only", passphraseBytes = null, enableBiometric = true)
+    assertEquals("ed25519", bioOnly.keyType)
+    assertTrue(bioOnly.encrypted)
+    assertTrue(bioOnly.biometricEnabled)
+    assertTrue(bioOnly.fingerprint?.startsWith("SHA256:") == true)
+    assertTrue(bioOnly.publicKey?.startsWith("ssh-ed25519 ") == true)
+    assertTrue(bioOnly.publicKey?.endsWith("bio-only") == true)
+    assertFalse(store.hasStandardKeyBlob(bioOnly.id))
+    assertTrue(store.hasBiometricKeyBlob(bioOnly.id))
+    assertNull(store.loadPrivateKeyBytes(bioOnly.id))
+
+    val bioOnlyEncFile = File(tempDir, "ssh/keys/${bioOnly.id}.enc")
+    val bioOnlyBioFile = File(tempDir, "ssh/keys/${bioOnly.id}.bio")
+    assertFalse(bioOnlyEncFile.exists())
+    assertTrue(bioOnlyBioFile.isFile)
+    assertFalse(bioOnlyBioFile.readText(Charsets.UTF_8).contains("PRIVATE KEY"))
+
+    val bioOnlyDecrypted = store.loadBiometricPrivateKeyBytes(bioOnly.id)!!
+    try {
+      val reloaded = KeyPair.load(JSch(), bioOnlyDecrypted, null)
+      try {
+        assertFalse(reloaded.isEncrypted)
+        assertEquals(bioOnly.fingerprint, SshKeyStore.sha256Fingerprint(reloaded.publicKeyBlob))
+      } finally {
+        reloaded.dispose()
+      }
+    } finally {
+      bioOnlyDecrypted.fill(0)
+    }
+
+    // 2. Passphrase + biometric: BOTH .enc (passphrase-encrypted) and .bio (unlocked)
+    val bothPass = "both-secret".toByteArray(Charsets.UTF_8)
+    val both = store.generateEd25519Key("both-key", passphraseBytes = bothPass, enableBiometric = true)
+    assertTrue(both.encrypted)
+    assertTrue(both.biometricEnabled)
+    assertTrue(store.hasStandardKeyBlob(both.id))
+    assertTrue(store.hasBiometricKeyBlob(both.id))
+
+    val bothEncBytes = store.loadPrivateKeyBytes(both.id)!!
+    val bothBioBytes = store.loadBiometricPrivateKeyBytes(both.id)!!
+    try {
+      val encPair = KeyPair.load(JSch(), bothEncBytes, null)
+      val bioPair = KeyPair.load(JSch(), bothBioBytes, null)
+      try {
+        assertTrue(encPair.isEncrypted)
+        assertFalse(bioPair.isEncrypted)
+        assertTrue(encPair.decrypt(bothPass))
+        assertArrayEquals(encPair.publicKeyBlob, bioPair.publicKeyBlob)
+      } finally {
+        encPair.dispose()
+        bioPair.dispose()
+      }
+    } finally {
+      bothPass.fill(0)
+      bothEncBytes.fill(0)
+      bothBioBytes.fill(0)
+    }
+
+    // 3. Plain passphrase: ONLY .enc, encrypted=true, biometricEnabled=false
+    val plainPass = "pass-only".toByteArray(Charsets.UTF_8)
+    val passOnly = store.generateEd25519Key("pass-key", passphraseBytes = plainPass, enableBiometric = false)
+    assertTrue(passOnly.encrypted)
+    assertFalse(passOnly.biometricEnabled)
+    assertTrue(store.hasStandardKeyBlob(passOnly.id))
+    assertFalse(store.hasBiometricKeyBlob(passOnly.id))
+    val passOnlyBytes = store.loadPrivateKeyBytes(passOnly.id)!!
+    try {
+      val pair = KeyPair.load(JSch(), passOnlyBytes, null)
+      try {
+        assertTrue(pair.isEncrypted)
+        assertTrue(pair.decrypt(plainPass))
+      } finally {
+        pair.dispose()
+      }
+    } finally {
+      plainPass.fill(0)
+      passOnlyBytes.fill(0)
+    }
+
+    // 4. Plain unencrypted: ONLY .enc, encrypted=false, biometricEnabled=false
+    val plain = store.generateEd25519Key("plain-key", passphraseBytes = null, enableBiometric = false)
+    assertFalse(plain.encrypted)
+    assertFalse(plain.biometricEnabled)
+    assertTrue(store.hasStandardKeyBlob(plain.id))
+    assertFalse(store.hasBiometricKeyBlob(plain.id))
+    assertTrue(plain.publicKey?.startsWith("ssh-ed25519 ") == true)
+  }
+
+  @Test
+  fun `generateEd25519Key fails cleanly without orphan files when biometric unavailable or auth required`() {
+    val bioCipher = TestBiometricCipher(available = false)
+    val store = SshKeyStore(tempDir, TestXorCipher(), biometricCipher = bioCipher)
+    val keysDir = File(tempDir, "ssh/keys")
+
+    var unavailableThrew = false
+    try {
+      store.generateEd25519Key("nope", enableBiometric = true)
+    } catch (_: IllegalStateException) {
+      unavailableThrew = true
+    }
+    assertTrue(unavailableThrew)
+    assertEquals(0, keysDir.listFiles()?.size ?: 0)
+    assertTrue(store.listKeys().isEmpty())
+
+    bioCipher.available = true
+    bioCipher.throwAuthRequiredOnEncrypt = true
+    var authThrew = false
+    try {
+      store.generateEd25519Key("needs-auth", passphraseBytes = "pw".toByteArray(Charsets.UTF_8), enableBiometric = true)
+    } catch (_: BiometricAuthRequiredException) {
+      authThrew = true
+    }
+    assertTrue(authThrew)
+    assertEquals(0, keysDir.listFiles()?.size ?: 0)
+    assertTrue(store.listKeys().isEmpty())
+  }
+
+  @Test
+  fun `enable disable and delete manage biometric blobs and propagate biometric exceptions`() {
+    val bioCipher = TestBiometricCipher(available = true)
+    val store = SshKeyStore(tempDir, TestXorCipher(), biometricCipher = bioCipher)
+    val jsch = JSch()
+
+    val pair = KeyPair.genKeyPair(jsch, KeyPair.ED25519)
+    val unlockedOut = ByteArrayOutputStream()
+    val encOut = ByteArrayOutputStream()
+    val pass = "secret-pass".toByteArray(Charsets.UTF_8)
+    pair.writeOpenSSHv1PrivateKey(unlockedOut, null)
+    pair.writeOpenSSHv1PrivateKey(encOut, pass)
+    pair.dispose()
+    val unlockedBytes = unlockedOut.toByteArray()
+    val encBytes = encOut.toByteArray()
+
+    try {
+      val meta = store.importPrivateKey("id_work", encBytes)
+      assertTrue(meta.encrypted)
+      assertFalse(meta.biometricEnabled)
+
+      // Auth failure on enable leaves disk and metadata untouched
+      bioCipher.throwAuthRequiredOnEncrypt = true
+      var enableAuthThrew = false
+      try {
+        store.enableBiometricUnlock(meta.id, unlockedBytes)
+      } catch (_: BiometricAuthRequiredException) {
+        enableAuthThrew = true
+      }
+      assertTrue(enableAuthThrew)
+      assertFalse(store.hasBiometricKeyBlob(meta.id))
+      assertFalse(store.findKey(meta.id)!!.biometricEnabled)
+
+      // Successful enable writes .bio and keeps .enc intact
+      bioCipher.throwAuthRequiredOnEncrypt = false
+      val enabled = store.enableBiometricUnlock(meta.id, unlockedBytes)
+      assertTrue(enabled.biometricEnabled)
+      assertTrue(store.hasStandardKeyBlob(meta.id))
+      assertTrue(store.hasBiometricKeyBlob(meta.id))
+      assertArrayEquals(unlockedBytes, store.loadBiometricPrivateKeyBytes(meta.id))
+      assertArrayEquals(encBytes, store.loadPrivateKeyBytes(meta.id))
+
+      // Decrypt propagates BiometricAuthRequiredException
+      bioCipher.throwAuthRequiredOnDecrypt = true
+      var decryptAuthThrew = false
+      try {
+        store.loadBiometricPrivateKeyBytes(meta.id)
+      } catch (_: BiometricAuthRequiredException) {
+        decryptAuthThrew = true
+      }
+      assertTrue(decryptAuthThrew)
+      bioCipher.throwAuthRequiredOnDecrypt = false
+
+      // Decrypt propagates BiometricKeyInvalidatedException
+      bioCipher.throwInvalidatedOnDecrypt = true
+      var invalidatedThrew = false
+      try {
+        store.loadBiometricPrivateKeyBytes(meta.id)
+      } catch (_: BiometricKeyInvalidatedException) {
+        invalidatedThrew = true
+      }
+      assertTrue(invalidatedThrew)
+      bioCipher.throwInvalidatedOnDecrypt = false
+
+      // Disable deletes .bio while keeping .enc intact
+      val disabled = store.disableBiometricUnlock(meta.id)
+      assertNotNull(disabled)
+      assertFalse(disabled!!.biometricEnabled)
+      assertFalse(store.hasBiometricKeyBlob(meta.id))
+      assertTrue(store.hasStandardKeyBlob(meta.id))
+      assertArrayEquals(encBytes, store.loadPrivateKeyBytes(meta.id))
+
+      // Re-enable then deleteKey removes BOTH .enc and .bio and unlinks profiles
+      store.enableBiometricUnlock(meta.id, unlockedBytes)
+      val profile = store.saveProfile(
+        SshHostProfileRecord(
+          id = "",
+          name = "work",
+          host = "work.local",
+          port = 22,
+          username = "alice",
+          keyId = meta.id,
+        ),
+      )
+      store.deleteKey(meta.id)
+      assertFalse(store.hasStandardKeyBlob(meta.id))
+      assertFalse(store.hasBiometricKeyBlob(meta.id))
+      assertNull(store.findProfile(profile.id)?.keyId)
+    } finally {
+      pass.fill(0)
+      unlockedBytes.fill(0)
+      encBytes.fill(0)
+    }
+  }
+
+  @Test
+  fun `rejects traversal keyIds for biometric key files`() {
+    val bioCipher = TestBiometricCipher(available = true)
+    val store = SshKeyStore(tempDir, TestXorCipher(), biometricCipher = bioCipher)
+    val sshDir = File(tempDir, "ssh")
+    sshDir.mkdirs()
+    val sentinelBio = File(sshDir, "sentinel.bio")
+    sentinelBio.writeBytes(bioCipher.encrypt("bio-secret".toByteArray(Charsets.UTF_8)))
+
+    for (badId in listOf("../sentinel", "../../etc/passwd", "a/b", "")) {
+      assertFalse(store.hasBiometricKeyBlob(badId))
+      assertNull(store.loadBiometricPrivateKeyBytes(badId))
+      assertNull(store.disableBiometricUnlock(badId))
+      var enableThrew = false
+      try {
+        store.enableBiometricUnlock(badId, byteArrayOf(1, 2, 3))
+      } catch (_: IllegalArgumentException) {
+        enableThrew = true
+      }
+      assertTrue(enableThrew)
+      store.deleteKey(badId)
+      assertTrue("Sentinel .bio outside keysDir must remain untouched for '$badId'", sentinelBio.isFile)
     }
   }
 }

@@ -238,6 +238,16 @@ export interface HostConnectionAdapter {
   }): Promise<Result<SshAgentStatus, AppError>>;
   lockSshKey?(keyId: string): Promise<Result<SshAgentStatus, AppError>>;
   lockAllSshKeys?(): Promise<Result<SshAgentStatus, AppError>>;
+  generateSshKey?(request: {
+    readonly name: string;
+    readonly enableBiometric?: boolean;
+    readonly passphrase?: string;
+  }): Promise<Result<SshKeyInfo, AppError>>;
+  enableSshKeyBiometric?(request: {
+    readonly keyId: string;
+    readonly passphrase?: string;
+  }): Promise<Result<SshKeyInfo, AppError>>;
+  disableSshKeyBiometric?(keyId: string): Promise<Result<SshKeyInfo, AppError>>;
 }
 
 export interface AppRuntimeInfo {

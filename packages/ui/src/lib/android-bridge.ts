@@ -320,6 +320,21 @@ export function createAndroidHostBridge(
         }),
       lockSshKey: (keyId) => callResult<SshAgentStatus>("connection.lockSshKey", { keyId }),
       lockAllSshKeys: () => callResult<SshAgentStatus>("connection.lockAllSshKeys"),
+      generateSshKey: (request) =>
+        callResult<SshKeyInfo>("connection.generateSshKey", {
+          name: request.name,
+          ...(request.enableBiometric !== undefined
+            ? { enableBiometric: request.enableBiometric }
+            : {}),
+          ...(request.passphrase !== undefined ? { passphrase: request.passphrase } : {}),
+        }),
+      enableSshKeyBiometric: (request) =>
+        callResult<SshKeyInfo>("connection.enableSshKeyBiometric", {
+          keyId: request.keyId,
+          ...(request.passphrase !== undefined ? { passphrase: request.passphrase } : {}),
+        }),
+      disableSshKeyBiometric: (keyId) =>
+        callResult<SshKeyInfo>("connection.disableSshKeyBiometric", { keyId }),
     },
   };
 }

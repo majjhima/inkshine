@@ -22,6 +22,16 @@ Android enforces strict app sandboxing and W^X / SELinux rules on API 29+, preve
 
 ---
 
+## SSH Key Agent & Biometric Unlock
+
+In **Host & Storage** → **SSH Host (Built-in Client)**, Android bundles a RAM-only SSH Key Agent and optional Android Keystore protection:
+
+- **In-Memory SSH Key Agent:** Unlocked private keys stay solely in RAM — passphrases are never written to disk, preferences, logs, or WebView storage. Configure **Auto-lock** TTL (`5 min`, `15 min`, `1 hour`, or `Until app closes`), optionally enable **Lock keys when screen turns off**, or tap **Lock** / **Lock All Keys** at any time.
+- **Biometric / Device Lock Unlock:** On devices with biometrics or a PIN/pattern/password lock, enable **Unlock with Biometric / Device Lock** when generating a key or tap **Enable Biometric** on an encrypted key. Connecting or tapping **Unlock (Biometric)** prompts Android's `BiometricPrompt` via a timed `AndroidKeyStore` key (`15 s` validity). Locking a key manually requires re-authentication on the next unlock. If device biometric credentials are invalidated, biometric unlock is cleared and passphrase keys fall back to passphrase entry.
+- **In-App Ed25519 Key Generation:** Tap **Generate Key…** to create an Ed25519 key pair directly on-device, then tap **Copy Public Key** to paste the `ssh-ed25519 …` line into your server's `~/.ssh/authorized_keys`. Biometric-only keys (biometric enabled with no passphrase) are stored **exclusively** in an `AndroidKeyStore`-wrapped `.bio` blob with no `.enc` fallback; deleting the key removes both `.enc` and `.bio` blobs.
+
+---
+
 ## Termux Setup Prerequisites
 
 1. **Install the F-Droid or GitHub build of Termux** (the legacy Google Play build has stale repositories and cannot install current Node/`ripgrep` packages).

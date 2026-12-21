@@ -75,6 +75,11 @@
   let sshChallenge = $state<SshHostKeyChallenge | null>(null);
   let sshRemoteDisabled = $state(false);
   let sshAgentStatus = $state<SshAgentStatus | null>(null);
+  let showGenerateSshKey = $state(false);
+  let genKeyName = $state("inkshine-android");
+  let genKeyPassphrase = $state("");
+  let genKeyEnableBiometric = $state(true);
+  let copiedPublicKey = $state(false);
 
   let browsePath = $state("");
   let browseParent = $state<string | null>(null);
@@ -127,7 +132,7 @@
 
   async function unlockSelectedSshKey() {
     if (!connection.unlockSshKey || !selectedSshKey) return;
-    if (selectedSshKey.encrypted && !sshPassphrase) {
+    if (selectedSshKey.encrypted && !selectedSshKey.biometricEnabled && !sshPassphrase) {
       sshPassphraseNeeded = true;
       feedback = `Enter passphrase to unlock SSH key "${selectedSshKey.name}".`;
       return;
@@ -140,8 +145,12 @@
     });
     busy = false;
     if (!res.ok) {
-      sshPassphraseNeeded = true;
-      feedback = extractErrorText(res.error);
+      const errText = extractErrorText(res.error);
+      if (!selectedSshKey.biometricEnabled || /passphrase/i.test(errText)) {
+        sshPassphraseNeeded = true;
+      }
+      await refreshSshLists();
+      feedback = errText;
       return;
     }
     sshAgentStatus = res.value;
@@ -149,6 +158,91 @@
     sshPassphraseNeeded = false;
     await refreshSshLists();
     feedback = `Unlocked SSH key "${selectedSshKey.name}" in RAM.`;
+  }
+
+  async function generateNewSshKey() {
+    if (!connection.generateSshKey) return;
+    const cleanName = genKeyName.trim() || "inkshine-android";
+    const enableBiometric = Boolean(sshAgentStatus?.biometricAvailable) && genKeyEnableBiometric;
+    busy = true;
+    feedback = null;
+    const res = await connection.generateSshKey({
+      name: cleanName,
+      enableBiometric,
+      passphrase: genKeyPassphrase || undefined,
+    });
+    busy = false;
+    if (!res.ok) {
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    await refreshSshLists();
+    sshKeyId = res.value.id;
+    sshPassphrase = "";
+    genKeyPassphrase = "";
+    genKeyName = "inkshine-android";
+    showGenerateSshKey = false;
+    copiedPublicKey = false;
+    sshPassphraseNeeded =
+      res.value.encrypted && !res.value.unlocked && !res.value.biometricEnabled;
+    feedback = `Generated Ed25519 SSH key "${res.value.name}".${
+      res.value.publicKey ? " Copy its public key into your server's authorized_keys." : ""
+    }`;
+  }
+
+  async function enableBiometricForSelectedKey() {
+    if (!connection.enableSshKeyBiometric || !selectedSshKey) return;
+    if (selectedSshKey.encrypted && !selectedSshKeyUnlocked && !sshPassphrase) {
+      sshPassphraseNeeded = true;
+      feedback = `Enter passphrase to unlock "${selectedSshKey.name}" before enabling biometric unlock.`;
+      return;
+    }
+    busy = true;
+    feedback = null;
+    const res = await connection.enableSshKeyBiometric({
+      keyId: selectedSshKey.id,
+      passphrase: sshPassphrase || undefined,
+    });
+    busy = false;
+    if (!res.ok) {
+      const errText = extractErrorText(res.error);
+      if (/passphrase/i.test(errText)) sshPassphraseNeeded = true;
+      feedback = errText;
+      return;
+    }
+    sshPassphrase = "";
+    sshPassphraseNeeded = false;
+    await refreshSshLists();
+    feedback = `Enabled biometric / device lock unlock for "${res.value.name}".`;
+  }
+
+  async function disableBiometricForSelectedKey() {
+    if (!connection.disableSshKeyBiometric || !selectedSshKey) return;
+    busy = true;
+    feedback = null;
+    const res = await connection.disableSshKeyBiometric(selectedSshKey.id);
+    busy = false;
+    if (!res.ok) {
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    await refreshSshLists();
+    feedback = `Disabled biometric unlock for "${res.value.name}".`;
+  }
+
+  async function copySelectedPublicKey() {
+    const pubKey = selectedSshKey?.publicKey?.trim();
+    if (!pubKey) return;
+    try {
+      await navigator.clipboard.writeText(pubKey);
+      copiedPublicKey = true;
+      feedback = `Copied public key for "${selectedSshKey?.name ?? "SSH key"}".`;
+      setTimeout(() => {
+        copiedPublicKey = false;
+      }, 2200);
+    } catch {
+      feedback = "Clipboard unavailable — unable to copy public key.";
+    }
   }
 
   async function lockSelectedSshKey() {
@@ -245,6 +339,11 @@
       feedback = null;
       copiedSetup = false;
       copiedExternalSsh = false;
+      copiedPublicKey = false;
+      showGenerateSshKey = false;
+      genKeyName = "inkshine-android";
+      genKeyPassphrase = "";
+      genKeyEnableBiometric = true;
       sshChallenge = null;
       sshRemoteDisabled = false;
       if (connState.mode === "remote" && connState.serverUrl && !remoteUrl) {
@@ -374,6 +473,7 @@
     sshKeyId = "";
     sshPassphrase = "";
     sshPassphraseNeeded = false;
+    copiedPublicKey = false;
     await refreshSshLists();
   }
 
@@ -822,6 +922,7 @@
                   onchange={() => {
                     sshPassphrase = "";
                     sshPassphraseNeeded = false;
+                    copiedPublicKey = false;
                   }}
                 >
                   <option value="">
@@ -833,20 +934,10 @@
                   </option>
                   {#each sshKeys as key (key.id)}
                     <option value={key.id}>
-                      {key.name} ({key.keyType}){key.encrypted ? (key.unlocked ? " 🔓" : " 🔒") : ""}
+                      {key.name} ({key.keyType}){key.encrypted ? (key.unlocked ? " 🔓" : key.biometricEnabled ? " 🔐" : " 🔒") : ""}
                     </option>
                   {/each}
                 </select>
-                {#if connection.importSshKey}
-                  <button
-                    type="button"
-                    class="btn"
-                    disabled={busy}
-                    onclick={() => void importSshPrivateKey()}
-                  >
-                    Import Key…
-                  </button>
-                {/if}
                 {#if sshKeyId && connection.deleteSshKey}
                   <button
                     type="button"
@@ -861,7 +952,101 @@
                 {/if}
               </div>
 
-              {#if (selectedSshKey?.encrypted && !selectedSshKeyUnlocked) || sshPassphraseNeeded}
+              {#if connection.importSshKey || connection.generateSshKey || selectedSshKey?.publicKey}
+                <div class="card-actions">
+                  {#if connection.importSshKey}
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => void importSshPrivateKey()}
+                    >
+                      Import Key…
+                    </button>
+                  {/if}
+                  {#if connection.generateSshKey}
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => {
+                        showGenerateSshKey = !showGenerateSshKey;
+                        if (showGenerateSshKey) {
+                          genKeyEnableBiometric = Boolean(sshAgentStatus?.biometricAvailable);
+                        } else {
+                          genKeyPassphrase = "";
+                        }
+                      }}
+                    >
+                      Generate Key…
+                    </button>
+                  {/if}
+                  {#if selectedSshKey?.publicKey}
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => void copySelectedPublicKey()}
+                    >
+                      {copiedPublicKey ? "Copied!" : "Copy Public Key"}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if showGenerateSshKey && connection.generateSshKey}
+                <div class="agent-panel" role="group" aria-label="Generate Ed25519 SSH key">
+                  <div class="agent-title">Generate Ed25519 SSH Key</div>
+                  <input
+                    type="text"
+                    bind:value={genKeyName}
+                    placeholder="Key name (e.g. inkshine-android)"
+                    aria-label="New SSH key name"
+                  />
+                  <input
+                    type="password"
+                    bind:value={genKeyPassphrase}
+                    placeholder={sshAgentStatus?.biometricAvailable && genKeyEnableBiometric
+                      ? "Optional passphrase fallback (never saved)"
+                      : "Passphrase (optional, never saved)"}
+                    aria-label="New SSH key passphrase"
+                  />
+                  {#if sshAgentStatus?.biometricAvailable}
+                    <label class="inline-check">
+                      <input type="checkbox" bind:checked={genKeyEnableBiometric} />
+                      <span>Unlock with Biometric / Device Lock</span>
+                    </label>
+                    {#if genKeyEnableBiometric && !genKeyPassphrase}
+                      <div class="agent-note">
+                        Biometric-only keys are stored exclusively under Android Keystore biometric/device lock — no unencrypted copy is saved.
+                      </div>
+                    {/if}
+                  {/if}
+                  <div class="card-actions">
+                    <button
+                      type="button"
+                      class="btn mini primary"
+                      disabled={busy}
+                      onclick={() => void generateNewSshKey()}
+                    >
+                      Create Ed25519 Key
+                    </button>
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => {
+                        showGenerateSshKey = false;
+                        genKeyPassphrase = "";
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              {/if}
+
+              {#if (selectedSshKey?.encrypted && !selectedSshKeyUnlocked && !selectedSshKey.biometricEnabled) || sshPassphraseNeeded}
                 <input
                   type="password"
                   bind:value={sshPassphrase}
@@ -897,8 +1082,29 @@
                         disabled={busy}
                         onclick={() => void unlockSelectedSshKey()}
                       >
-                        Unlock
+                        {selectedSshKey.biometricEnabled ? "Unlock (Biometric)" : "Unlock"}
                       </button>
+                    {/if}
+                    {#if sshAgentStatus?.biometricAvailable && selectedSshKey?.encrypted}
+                      {#if selectedSshKey.biometricEnabled && connection.disableSshKeyBiometric}
+                        <button
+                          type="button"
+                          class="btn mini"
+                          disabled={busy}
+                          onclick={() => void disableBiometricForSelectedKey()}
+                        >
+                          Disable Biometric
+                        </button>
+                      {:else if !selectedSshKey.biometricEnabled && connection.enableSshKeyBiometric}
+                        <button
+                          type="button"
+                          class="btn mini"
+                          disabled={busy}
+                          onclick={() => void enableBiometricForSelectedKey()}
+                        >
+                          Enable Biometric
+                        </button>
+                      {/if}
                     {/if}
                     {#if unlockedKeyCount > 0 && connection.lockAllSshKeys}
                       <button

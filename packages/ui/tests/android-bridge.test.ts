@@ -223,4 +223,66 @@ describe("android-bridge", () => {
       value: { ...status, unlockedKeyIds: [] },
     });
   });
+
+  it("dispatches SSH key generation and biometric enable/disable RPCs", async () => {
+    const { bridge, calls, reply } = setupBridge();
+    const keyInfo = {
+      id: "k-gen-1",
+      name: "inkshine-android",
+      keyType: "ed25519",
+      encrypted: true,
+      fingerprint: "SHA256:abc",
+      createdAt: 1234,
+      unlocked: true,
+      biometricEnabled: true,
+      publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest inkshine-android",
+    };
+
+    const genFullPromise = bridge.connection?.generateSshKey?.({
+      name: "inkshine-android",
+      enableBiometric: true,
+      passphrase: "pw",
+    });
+    expect(calls[0]?.method).toBe("connection.generateSshKey");
+    expect(calls[0]?.params).toEqual({
+      name: "inkshine-android",
+      enableBiometric: true,
+      passphrase: "pw",
+    });
+    reply(calls[0]?.requestId ?? "", true, { ok: true, value: keyInfo });
+    expect(await genFullPromise).toEqual({ ok: true, value: keyInfo });
+
+    const genMinimalPromise = bridge.connection?.generateSshKey?.({ name: "plain-key" });
+    expect(calls[1]?.method).toBe("connection.generateSshKey");
+    expect(calls[1]?.params).toEqual({ name: "plain-key" });
+    reply(calls[1]?.requestId ?? "", true, {
+      ok: true,
+      value: { ...keyInfo, id: "k-gen-2", name: "plain-key", biometricEnabled: false },
+    });
+    expect((await genMinimalPromise)?.ok).toBe(true);
+
+    const enableWithPassPromise = bridge.connection?.enableSshKeyBiometric?.({
+      keyId: "k-gen-2",
+      passphrase: "secret",
+    });
+    expect(calls[2]?.method).toBe("connection.enableSshKeyBiometric");
+    expect(calls[2]?.params).toEqual({ keyId: "k-gen-2", passphrase: "secret" });
+    reply(calls[2]?.requestId ?? "", true, { ok: true, value: { ...keyInfo, id: "k-gen-2" } });
+    expect((await enableWithPassPromise)?.ok).toBe(true);
+
+    const enableNoPassPromise = bridge.connection?.enableSshKeyBiometric?.({ keyId: "k-gen-2" });
+    expect(calls[3]?.method).toBe("connection.enableSshKeyBiometric");
+    expect(calls[3]?.params).toEqual({ keyId: "k-gen-2" });
+    reply(calls[3]?.requestId ?? "", true, { ok: true, value: { ...keyInfo, id: "k-gen-2" } });
+    expect((await enableNoPassPromise)?.ok).toBe(true);
+
+    const disablePromise = bridge.connection?.disableSshKeyBiometric?.("k-gen-2");
+    expect(calls[4]?.method).toBe("connection.disableSshKeyBiometric");
+    expect(calls[4]?.params).toEqual({ keyId: "k-gen-2" });
+    reply(calls[4]?.requestId ?? "", true, {
+      ok: true,
+      value: { ...keyInfo, id: "k-gen-2", biometricEnabled: false },
+    });
+    expect((await disablePromise)?.ok).toBe(true);
+  });
 });
