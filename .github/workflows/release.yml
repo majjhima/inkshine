@@ -190,6 +190,9 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           path: release-assets
@@ -214,12 +217,36 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
+      - name: Prepare release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)"
+          NOTES_PATH="${RUNNER_TEMP}/release-notes.md"
+          node scripts/extract-release-notes.mjs "${TAG}" \
+            --changelog CHANGELOG.md \
+            --prev-tag "${PREV_TAG}" \
+            --repo "${REPO}" \
+            --out "${NOTES_PATH}" \
+            --allow-missing
+          if [ -s "${NOTES_PATH}" ]; then
+            echo "file=${NOTES_PATH}" >> "$GITHUB_OUTPUT"
+          else
+            echo "file=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
         run: |
+          NOTES_ARGS=(--generate-notes)
+          if [ -n "${NOTES_FILE}" ] && [ -s "${NOTES_FILE}" ]; then
+            NOTES_ARGS=(--notes-file "${NOTES_FILE}")
+          fi
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --repo "${GITHUB_REPOSITORY}" \
             --draft \
-            --generate-notes \
+            "${NOTES_ARGS[@]}" \
             --title "Inkshine ${GITHUB_REF_NAME}"
