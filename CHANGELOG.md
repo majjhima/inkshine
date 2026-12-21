@@ -4,6 +4,28 @@ All notable changes to Inkshine will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+- **Options dialog & live theme picker:** Manage user settings from a single dialog (`Ctrl+Shift+,`, gear icon, or status bar palette name) with a visual theme picker (`Omarchy`, live `System`, `Dark`, `Light`), font size, sidebar width, default Markdown mode, word wrap, Vim mode, backlinks, autosave delay presets, and quick links to **Host & Storage…** and **About Inkshine…**.
+- **About dialog & git dev version tracking:** View the running version and distribution info in the About dialog (accessible from the status bar, Command Palette, and Options dialog) and via `inkshine --version` / `is --version`, including commit-ahead dev versions between release tags.
+- **Line-ending normalization, per-file memory & statusbar warnings:** Normalize files between Linux (`LF`) and Windows (`CRLF`) with per-file preference memory across edits, and show a status bar warning badge (`⚠ Mixed`, `⚠ CRLF`, `⚠ LF` — visible on compact screens too) whenever a file has mixed or non-standard endings for the current OS.
+- **Android RAM-only SSH Key Agent & biometric unlock:** Keep unlocked SSH keys strictly in memory with configurable TTL auto-lock (`5 min`, `15 min`, `1 hour`, `Until app closes`), optional screen-off lock, Lock / Lock All controls, Android Keystore biometric/device-lock timed unlock, and on-device Ed25519 key generation.
+- **Restricted OpenSSH `authorized_keys` generation:** Automatically build a single-line restricted entry (`restrict,port-forwarding,permitopen="127.0.0.1:*",command="..."`) locking keys to `inkshine-host` with loopback forwarding only (no `--workspace`, no `$SSH_ORIGINAL_COMMAND`), with copy/view controls in **Host & Storage** and automatic post-connect `workspaces.open` for saved profile folders.
+- **Inline SSH key removal confirmation:** Require origin-aware inline confirmation (listing affected saved SSH profiles) before removing a key, warning clearly when deleting an Inkshine-generated key permanently destroys the private key while imported keys leave the original external file untouched.
+- **SSH disconnect edit-lock, auto-reconnect & remembered folder:** Lock open SSH files into a byte-safe read-only state on unexpected disconnect while preserving tabs, cursor, scroll position, and dirty edits; automatically prompt biometric/passphrase unlock and reconnect on resume; and remember the last SSH workspace folder per profile/host to restore on reconnect.
+- **Workspaces dialog active host display:** Show the active Host & Storage system, connection status indicator, and incoming SSH host badge directly inside the Workspaces dialog.
+- **Missing CLI file confirmation:** Prompt before creating a file specified on the command line that does not exist yet, identifying the target or new workspace and exiting cleanly without creating a workspace on cancel.
+
+### Changed
+- **Automatic CLI & shortcut installation:** Packaged desktop builds (especially Linux AppImage, plus macOS and Windows) automatically install `is` and `inkshine` CLI commands and desktop application shortcuts on launch.
+- **Trailing newline on save:** Ensure non-empty files end with a trailing newline using the file's active line ending on save, while preserving zero-byte mutation on open, scroll, and mode switches.
+- **Closest known workspace reuse on CLI open:** Resolve CLI file arguments against open and known workspace roots (deepest match) with zero filesystem scanning so opening nested files never creates redundant parent workspaces.
+- **Versioned Android APK outputs & signing diagnostics:** Copy local `pnpm android:build` / `pnpm android:build:release` APKs to `release/Inkshine-<version>-android-universal[-unsigned|-debug].apk` matching GitHub Release artifact names (keeping Gradle's raw outputs intact), add secret-free signing status diagnostics with fail-closed `--signed` / partial-env checks, and pass `-PrequireSigning=true` on tagged CI release builds.
+
+### Fixed
+- **Windows desktop-integration tests:** Handle Windows backslash `TryExec` escaping and file permission modes properly in `desktop-integration.test.ts`.
+
 ## [0.1.0] - Initial Public Release
 
 ### Added
