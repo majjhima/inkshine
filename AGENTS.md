@@ -63,6 +63,11 @@ App-level shortcuts are handled in capture phase (`onkeydowncapture` in `package
 - **File Security:** All filesystem reads/writes and `inkshine-asset://` requests must confine paths (`confinePath`) to prevent `..` traversal and symlink escapes.
 - **Large Directory Safety:** `listWorkspaceTree` uses a breadth-first walk with an entry cap (`DEFAULT_MAX_TREE_ENTRIES = 5000`), skips unreadable subdirectories per-directory, and `WorkspaceWatcher` attaches subdirectory watches asynchronously so opening a single file in `$HOME` never blocks first paint.
 
+## Git & Parallel Agent Workflow
+
+- **Atomic Commits:** Keep each feature, bug fix, or enhancement in its own focused, atomic commit. Never mix unrelated changes in the same staged change set or commit.
+- **Isolated Sub-Agents:** When a request spans multiple independent features, fixes, or enhancements, prefer delegating each change to a sub-agent in a separate thread with its own isolated git worktree/branch (`isolation: "worktree"` or `git worktree`), verifying and merging or committing each cleanly one at a time.
+
 ## Documentation Map
 
 - [README.md](README.md) — Overview, features, and install downloads
