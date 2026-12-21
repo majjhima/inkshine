@@ -147,15 +147,17 @@ mkdir -p ~/.local/share/inkshine-signing && chmod 700 ~/.local/share/inkshine-si
 keytool -genkeypair -v -keystore ~/.local/share/inkshine-signing/inkshine-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias inkshine
 ```
 
-To run a signed local release build (`pnpm android:build:release`) without putting passwords in shell history or your interactive shell environment, prompt silently in a subshell:
+To run a signed local release build (`pnpm android:build:release`) without putting passwords in shell history or your interactive shell environment, use `ANDROID_KEYSTORE_PATH` (a file path on disk; `~/` is supported — `ANDROID_KEYSTORE_BASE64` is only for CI). Set the path and alias before reading from `/dev/tty`, and pass `-- --signed` so the build fails closed if anything is missing:
 
 ```bash
 (
-  read -rs -p "Keystore password: " pw; echo
   export ANDROID_KEYSTORE_PATH="$HOME/.local/share/inkshine-signing/inkshine-release.jks"
   export ANDROID_KEY_ALIAS="inkshine"
-  export ANDROID_KEYSTORE_PASSWORD="$pw"
-  export ANDROID_KEY_PASSWORD="$pw"
-  pnpm android:build:release
+  read -rs -p "Keystore password: " ANDROID_KEYSTORE_PASSWORD </dev/tty; echo
+  export ANDROID_KEYSTORE_PASSWORD
+  export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+  pnpm android:build:release -- --signed
 )
 ```
+
+`pnpm android:build:release` prints a secret-free signing status checklist (`SIGNED` vs `UNSIGNED`, keystore path found/missing, alias, and `set`/`missing` for each password) before starting Gradle, and fails closed if `--signed` is passed or any signing variable is partially configured.

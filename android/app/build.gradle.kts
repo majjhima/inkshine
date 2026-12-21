@@ -25,12 +25,49 @@ val releaseStorePath = signingProp("storeFile", "ANDROID_KEYSTORE_PATH")
 val releaseStorePassword = signingProp("storePassword", "ANDROID_KEYSTORE_PASSWORD")
 val releaseKeyAlias = signingProp("keyAlias", "ANDROID_KEY_ALIAS")
 val releaseKeyPassword = signingProp("keyPassword", "ANDROID_KEY_PASSWORD")
+val releaseStoreExists = releaseStorePath != null && file(releaseStorePath).isFile
 val hasReleaseSigning =
-  releaseStorePath != null &&
-    file(releaseStorePath).isFile &&
+  releaseStoreExists &&
     releaseStorePassword != null &&
     releaseKeyAlias != null &&
     releaseKeyPassword != null
+val requireReleaseSigning =
+  project.findProperty("requireSigning")?.toString()?.equals("true", ignoreCase = true) == true
+val signingSource = when {
+  keystoreProps.isNotEmpty() -> "keystore.properties"
+  releaseStorePath != null ||
+    releaseStorePassword != null ||
+    releaseKeyAlias != null ||
+    releaseKeyPassword != null -> "env"
+  else -> "none"
+}
+val isReleaseRequested =
+  requireReleaseSigning ||
+    gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+
+if (isReleaseRequested) {
+  if (hasReleaseSigning) {
+    logger.lifecycle("Android release signing: ENABLED (source=$signingSource, alias=$releaseKeyAlias)")
+  } else {
+    val storeState = when {
+      releaseStorePath == null -> "not-set"
+      releaseStoreExists -> "found"
+      else -> "not-found"
+    }
+    logger.lifecycle(
+      "Android release signing: UNSIGNED (" +
+        "storeFile=$storeState, " +
+        "alias=${if (releaseKeyAlias != null) "set" else "missing"}, " +
+        "storePassword=${if (releaseStorePassword != null) "set" else "missing"}, " +
+        "keyPassword=${if (releaseKeyPassword != null) "set" else "missing"})",
+    )
+  }
+  if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+      "Signed release build required (-PrequireSigning=true), but release signing configuration is incomplete.",
+    )
+  }
+}
 
 android {
   namespace = "dev.inkshine.app"

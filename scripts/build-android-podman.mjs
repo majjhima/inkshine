@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAndroidReleaseSigning } from "./android-signing.mjs";
 import { resolveVersion } from "./resolve-version.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -14,9 +15,35 @@ const resolvedVersion = resolveVersion({ repoRoot });
 
 const args = new Set(process.argv.slice(2));
 const isRelease = args.has("--release");
+const requireSigning = args.has("--signed") || process.env.INKSHINE_ANDROID_REQUIRE_SIGNING === "1";
 const skipTests = args.has("--no-test");
 const skipSync = args.has("--no-sync");
 const forceRebuild = args.has("--rebuild") || process.env.INKSHINE_ANDROID_REBUILD === "1";
+
+const hasKeystoreProperties = fs.existsSync(path.join(androidDir, "keystore.properties"));
+const signing = resolveAndroidReleaseSigning({
+  isRelease,
+  requireSigning,
+  env: process.env,
+  homeDir: os.homedir(),
+  isFile: (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  },
+  hasKeystoreProperties,
+});
+
+if (signing.statusLines.length > 0) {
+  const printer = signing.ok ? console.log : console.error;
+  printer(signing.statusLines.join("\n"));
+}
+if (!signing.ok) {
+  console.error(`\n${signing.errorMessage}`);
+  process.exit(1);
+}
 
 const podmanCheck = spawnSync("podman", ["--version"], { stdio: "ignore" });
 if (podmanCheck.status !== 0) {
@@ -98,20 +125,7 @@ const podmanRunArgs = [
   "JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true",
 ];
 
-const keystorePath = process.env.ANDROID_KEYSTORE_PATH;
-if (isRelease && keystorePath && fs.existsSync(keystorePath)) {
-  podmanRunArgs.push(
-    "-v",
-    `${path.resolve(keystorePath)}:/run/keystore.jks:ro`,
-    "-e",
-    "ANDROID_KEYSTORE_PATH=/run/keystore.jks",
-  );
-  for (const key of ["ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"]) {
-    if (process.env[key]) {
-      podmanRunArgs.push("-e", key);
-    }
-  }
-}
+podmanRunArgs.push(...signing.podmanArgs);
 
 podmanRunArgs.push(
   imageTag,
@@ -121,6 +135,7 @@ podmanRunArgs.push(
   "--no-daemon",
   `-PversionName=${resolvedVersion.version}`,
   `-PversionCode=${resolvedVersion.versionCode}`,
+  ...signing.gradleArgs,
   ...gradleTasks,
 );
 
@@ -129,29 +144,47 @@ if (runRes.status !== 0) {
   process.exit(runRes.status ?? 1);
 }
 
+const signedReleaseApk = path.join(
+  androidDir,
+  "app",
+  "build",
+  "outputs",
+  "apk",
+  "release",
+  "app-release.apk",
+);
+const unsignedReleaseApk = path.join(
+  androidDir,
+  "app",
+  "build",
+  "outputs",
+  "apk",
+  "release",
+  "app-release-unsigned.apk",
+);
 const apkCandidates = isRelease
-  ? [
-      path.join(androidDir, "app", "build", "outputs", "apk", "release", "app-release.apk"),
-      path.join(
-        androidDir,
-        "app",
-        "build",
-        "outputs",
-        "apk",
-        "release",
-        "app-release-unsigned.apk",
-      ),
-    ]
+  ? signing.mode === "signed"
+    ? [signedReleaseApk]
+    : hasKeystoreProperties
+      ? [signedReleaseApk, unsignedReleaseApk]
+      : [unsignedReleaseApk]
   : [path.join(androidDir, "app", "build", "outputs", "apk", "debug", "app-debug.apk")];
 
 const builtApk = apkCandidates.find((p) => fs.existsSync(p));
 if (!builtApk) {
-  console.error("Gradle completed, but expected APK output was not found.");
+  if (signing.mode === "signed") {
+    console.error("Gradle completed, but signed release APK (app-release.apk) was not produced.");
+  } else {
+    console.error("Gradle completed, but expected APK output was not found.");
+  }
   process.exit(1);
 }
 
 const sizeMb = (fs.statSync(builtApk).size / (1024 * 1024)).toFixed(2);
-console.log(`\nBuilt APK: ${builtApk} (${sizeMb} MB)`);
-if (!isRelease) {
+if (isRelease) {
+  const label = path.basename(builtApk) === "app-release.apk" ? "SIGNED" : "UNSIGNED";
+  console.log(`\nBuilt ${label} release APK: ${builtApk} (${sizeMb} MB)`);
+} else {
+  console.log(`\nBuilt debug APK: ${builtApk} (${sizeMb} MB)`);
   console.log(`Waydroid install: waydroid app install ${path.relative(repoRoot, builtApk)}`);
 }
