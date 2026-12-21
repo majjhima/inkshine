@@ -23,8 +23,10 @@
   } from "@inkshine/contracts";
   import {
     applyExternalReload,
+    buildEnsureTrailingNewlineTransaction,
     createManagedEditorState,
     jumpToLine,
+    type LineEnding,
     type ManagedEditorState,
     reconfigureMode,
     reconfigureThemeMode,
@@ -135,6 +137,8 @@
     hostBridge.windowControls.platform === "linux" ||
     hostBridge.windowControls.platform === "darwin" ||
     hostBridge.windowControls.platform === "win32";
+  const defaultLineEnding: LineEnding =
+    hostBridge.windowControls.platform === "win32" ? "\r\n" : "\n";
   let connectionState = $state<HostConnectionState>({
     mode: hostBridge.windowControls.platform === "android" ? "local-saf" : "local",
     status: "connected",
@@ -240,6 +244,7 @@
   let imageReloadSeq = 0;
   let settingsSaveQueue: Promise<unknown> = Promise.resolve();
   let themeUpdateSeq = 0;
+  let suppressAutoSchedule = 0;
 
   const activeTab = $derived(tabs.find((t) => samePath(t.filePath, activePath)) ?? null);
   const activeTextTab = $derived(activeTab?.kind === "text" ? activeTab : null);
@@ -1075,6 +1080,7 @@
       wordWrap: settings.wordWrap,
       touchMode: isTouch,
       themeMode: palette?.mode ?? "dark",
+      defaultLineEnding,
       initialCursorOffset: cursorOffset, // clamped by editor-core against the split doc
       wikilinks: wikilinkHostFor(currentFilePath),
       resolveAsset: (rel) => hostBridge.workspace.resolveAssetUrl(currentFilePath(), rel),
@@ -1088,8 +1094,10 @@
         target.doc = nextDoc;
         // Exact comparison against savedDoc ensures undoing all edits clears dirty state
         target.dirty = !nextDoc.eq(target.savedDoc);
-        scheduleHotExitSave();
-        if (target.dirty) scheduleAutosave();
+        if (suppressAutoSchedule === 0) {
+          scheduleHotExitSave();
+          if (target.dirty) scheduleAutosave();
+        }
       },
       onCursorChange: ({ line, col, offset }) => {
         const target = tabs.find((t) => t.id === tabId);
@@ -1112,8 +1120,8 @@
     if (isActive && editorView) {
       const prevSavedDoc = tab.savedDoc;
       // Set first: the reload's own doc change compares against it, so it never looks dirty
-      tab.savedDoc = textOf(content);
-      if (applyExternalReload(editorView, content)) {
+      tab.savedDoc = textOf(content, defaultLineEnding);
+      if (applyExternalReload(editorView, content, defaultLineEnding)) {
         tab.savedDoc = tab.doc = editorView.state.doc;
         tab.dirty = false;
         scheduleHotExitSave();
@@ -1272,7 +1280,7 @@
       name: basename(canonicalPath),
       managed,
       savedHash: isDirty ? (opts?.baseHashOverride ?? snapRes.value.hash) : snapRes.value.hash,
-      savedDoc: isDirty ? textOf(diskContent) : managed.state.doc,
+      savedDoc: isDirty ? textOf(diskContent, defaultLineEnding) : managed.state.doc,
       doc: managed.state.doc,
       dirty: isDirty,
       mode: tabMode,
@@ -1378,6 +1386,24 @@
     const tab = tabs.find((t): t is TextTab => t.kind === "text" && samePath(t.filePath, filePath));
     if (!tab) return;
     const expectedHash = forceOverwrite ? null : tab.savedHash;
+    const isActiveView = samePath(activePath, tab.filePath) && editorView !== null;
+    const currentState = isActiveView && editorView ? editorView.state : tab.managed.state;
+    const eolSpec = buildEnsureTrailingNewlineTransaction(currentState);
+    if (eolSpec) {
+      if (isActiveView && editorView) {
+        suppressAutoSchedule += 1;
+        try {
+          editorView.dispatch(eolSpec);
+        } finally {
+          suppressAutoSchedule -= 1;
+        }
+      } else {
+        const nextState = currentState.update(eolSpec).state;
+        tab.managed = { ...tab.managed, state: nextState };
+        tab.doc = nextState.doc;
+        tab.dirty = !tab.doc.eq(tab.savedDoc);
+      }
+    }
     const doc = tab.doc;
     const res = await hostBridge.workspace.writeFile(tab.filePath, tabText(tab, doc), expectedHash);
     if (res.ok) {

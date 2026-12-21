@@ -55,6 +55,8 @@ import { createInkshineSearchPanel } from "./search-panel.ts";
 import { inkshineBaseTheme } from "./theme.ts";
 import { type WikilinkHost, openWikilinkAtCursor, wikilinkExtensions } from "./wikilinks.ts";
 
+export type LineEnding = "\n" | "\r\n";
+
 export interface DocumentStateOptions {
   readonly filePath: string;
   readonly doc: string;
@@ -63,6 +65,7 @@ export interface DocumentStateOptions {
   readonly wordWrap?: boolean;
   readonly touchMode?: boolean;
   readonly themeMode: "dark" | "light";
+  readonly defaultLineEnding?: LineEnding;
   readonly initialCursorOffset?: number;
   readonly resolveAsset?: (relativePath: string) => string;
   readonly onOpenLink?: OpenLinkHandler;
@@ -177,14 +180,15 @@ export async function createManagedEditorState(
   });
 
   // Split once with the same rule as the separator, and clamp against the Text: "\r\n" counts as 1 there.
-  const text = textOf(options.doc);
+  const defaultLineEnding = options.defaultLineEnding ?? "\n";
+  const text = textOf(options.doc, defaultLineEnding);
   const initialAnchor = Math.max(0, Math.min(options.initialCursorOffset ?? 0, text.length));
 
   const state = EditorState.create({
     doc: text,
     selection: { anchor: initialAnchor },
     extensions: [
-      lineSeparatorExtension(options.doc),
+      lineSeparatorExtension(options.doc, defaultLineEnding),
       vimCompartment.of(options.vimEnabled ? vim() : []),
       themeModeCompartment.of(themeModeFacet.of(options.themeMode)),
       history(),
@@ -281,13 +285,20 @@ export { Text };
  * (Text.toString() always joins with "\n": callers must pass state.lineBreak when serializing.)
  * shortcut: a file mixing CRLF and bare LF shows the bare LF inside a line; fine until someone hits it.
  */
-function lineSeparatorFor(content: string): string | undefined {
+function lineSeparatorFor(
+  content: string,
+  defaultLineEnding: LineEnding = "\n",
+): string | undefined {
   // Only when every break is CRLF: a mostly-LF file with a stray CRLF must not become a few giant lines.
-  return content.includes("\r\n") && !/(^|[^\r])\n/.test(content) ? "\r\n" : undefined;
+  if (content.includes("\r\n") && !/(^|[^\r])\n/.test(content)) return "\r\n";
+  if (!content.includes("\n") && !content.includes("\r") && defaultLineEnding === "\r\n") {
+    return "\r\n";
+  }
+  return undefined;
 }
 
-function lineSeparatorExtension(content: string): Extension {
-  const sep = lineSeparatorFor(content);
+function lineSeparatorExtension(content: string, defaultLineEnding: LineEnding = "\n"): Extension {
+  const sep = lineSeparatorFor(content, defaultLineEnding);
   if (!sep) return [];
   return [
     EditorState.lineSeparator.of(sep),
@@ -297,9 +308,23 @@ function lineSeparatorExtension(content: string): Extension {
 }
 
 /** Split a string into a Text the same way the editor does for that content. */
-export function textOf(content: string): Text {
-  const sep = lineSeparatorFor(content);
+export function textOf(content: string, defaultLineEnding: LineEnding = "\n"): Text {
+  const sep = lineSeparatorFor(content, defaultLineEnding);
   return Text.of(sep ? content.split(sep) : content.split(/\r\n?|\n/));
+}
+
+/**
+ * Ensures a non-empty document ends with a trailing line break using its active lineBreak.
+ * Preserves selection and excludes the appended break from undo history so Ctrl+Z reverts user edits.
+ */
+export function buildEnsureTrailingNewlineTransaction(state: EditorState): TransactionSpec | null {
+  if (state.doc.length === 0) return null;
+  if (state.doc.line(state.doc.lines).length === 0) return null;
+  return {
+    changes: { from: state.doc.length, to: state.doc.length, insert: state.lineBreak },
+    selection: state.selection,
+    annotations: [Transaction.addToHistory.of(false)],
+  };
 }
 
 /**
@@ -309,8 +334,11 @@ export function textOf(content: string): Text {
 export function buildExternalReloadTransaction(
   state: EditorState,
   newContent: string,
+  defaultLineEnding: LineEnding = "\n",
 ): TransactionSpec | null {
-  if (state.facet(EditorState.lineSeparator) !== lineSeparatorFor(newContent)) return null;
+  if (state.facet(EditorState.lineSeparator) !== lineSeparatorFor(newContent, defaultLineEnding)) {
+    return null;
+  }
   const prevHead = state.selection.main.head;
   const nextHead = Math.min(prevHead, state.toText(newContent).length);
   return {
@@ -324,8 +352,12 @@ export function buildExternalReloadTransaction(
  * Swaps in new disk content, keeping cursor and scroll. Returns false when the new content uses a
  * different line separator: the caller must rebuild the state (the separator is fixed per state).
  */
-export function applyExternalReload(view: EditorView, newContent: string): boolean {
-  const spec = buildExternalReloadTransaction(view.state, newContent);
+export function applyExternalReload(
+  view: EditorView,
+  newContent: string,
+  defaultLineEnding: LineEnding = "\n",
+): boolean {
+  const spec = buildExternalReloadTransaction(view.state, newContent, defaultLineEnding);
   if (!spec) return false;
   const prevScrollTop = view.scrollDOM.scrollTop;
   const prevScrollLeft = view.scrollDOM.scrollLeft;

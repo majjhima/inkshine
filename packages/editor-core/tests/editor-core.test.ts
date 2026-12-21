@@ -2,6 +2,7 @@ import { undo } from "@codemirror/commands";
 import { Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
 import {
+  buildEnsureTrailingNewlineTransaction,
   buildExternalReloadTransaction,
   computeTableGridTemplate,
   createManagedEditorState,
@@ -204,5 +205,135 @@ describe("@inkshine/editor-core touch editing helpers", () => {
     expect(current.doc.line(1).text).toBe("  ## hello **world**");
     // CRLF separator stays intact across touch operations
     expect(current.sliceDoc()).toBe("  ## hello **world**\r\nsecond line\r\n");
+  });
+});
+
+describe("@inkshine/editor-core buildEnsureTrailingNewlineTransaction", () => {
+  it("appends LF, preserves cursor, excludes from undo history, and is idempotent", async () => {
+    const managed = await createManagedEditorState({
+      filePath: "note.md",
+      doc: "hello",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      initialCursorOffset: 5,
+    });
+    expect(managed.state.sliceDoc()).toBe("hello");
+
+    let current = managed.state.update({
+      changes: { from: 5, to: 5, insert: "!" },
+      selection: { anchor: 6 },
+    }).state;
+    const spec = buildEnsureTrailingNewlineTransaction(current);
+    expect(spec).not.toBeNull();
+    if (!spec) return;
+
+    const tr = current.update(spec);
+    expect(tr.annotation(Transaction.addToHistory)).toBe(false);
+    current = tr.state;
+    expect(current.sliceDoc()).toBe("hello!\n");
+    expect(current.selection.main.head).toBe(6);
+    expect(current.doc.lineAt(current.selection.main.head).number).toBe(1);
+
+    // Calling again is a no-op
+    expect(buildEnsureTrailingNewlineTransaction(current)).toBeNull();
+
+    // Undo reverts the user edit ("!"), not the appended trailing newline
+    const didUndo = editorUndo({
+      state: current,
+      dispatch: (undoTr) => {
+        current = undoTr.state;
+      },
+    });
+    expect(didUndo).toBe(true);
+    expect(current.sliceDoc()).toBe("hello\n");
+  });
+
+  it("appends CRLF to CRLF docs and leaves empty or already-terminated docs untouched", async () => {
+    const crlf = await createManagedEditorState({
+      filePath: "win.md",
+      doc: "a\r\nb",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+    const crlfSpec = buildEnsureTrailingNewlineTransaction(crlf.state);
+    expect(crlfSpec).not.toBeNull();
+    if (crlfSpec) {
+      const updated = crlf.state.update(crlfSpec).state;
+      expect(updated.sliceDoc()).toBe("a\r\nb\r\n");
+      expect(buildEnsureTrailingNewlineTransaction(updated)).toBeNull();
+    }
+
+    const empty = await createManagedEditorState({
+      filePath: "empty.md",
+      doc: "",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+    expect(buildEnsureTrailingNewlineTransaction(empty.state)).toBeNull();
+
+    const lfDone = await createManagedEditorState({
+      filePath: "done.md",
+      doc: "hello\n",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+    expect(buildEnsureTrailingNewlineTransaction(lfDone.state)).toBeNull();
+
+    const crlfDone = await createManagedEditorState({
+      filePath: "done-crlf.md",
+      doc: "a\r\nb\r\n",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+    expect(buildEnsureTrailingNewlineTransaction(crlfDone.state)).toBeNull();
+  });
+
+  it("uses Windows defaultLineEnding on single-line files while preserving LF files and zero-byte open", async () => {
+    const winSingle = await createManagedEditorState({
+      filePath: "single.txt",
+      doc: "hello",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\r\n",
+    });
+    // Zero-byte mutation on open
+    expect(winSingle.state.sliceDoc()).toBe("hello");
+    const singleSpec = buildEnsureTrailingNewlineTransaction(winSingle.state);
+    expect(singleSpec).not.toBeNull();
+    if (singleSpec) {
+      expect(winSingle.state.update(singleSpec).state.sliceDoc()).toBe("hello\r\n");
+    }
+
+    const winEmpty = await createManagedEditorState({
+      filePath: "empty.txt",
+      doc: "",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\r\n",
+    });
+    expect(winEmpty.state.sliceDoc()).toBe("");
+    expect(buildEnsureTrailingNewlineTransaction(winEmpty.state)).toBeNull();
+
+    const winLf = await createManagedEditorState({
+      filePath: "lf.txt",
+      doc: "a\nb",
+      mode: "raw",
+      vimEnabled: false,
+      themeMode: "dark",
+      defaultLineEnding: "\r\n",
+    });
+    expect(winLf.state.sliceDoc()).toBe("a\nb");
+    const lfSpec = buildEnsureTrailingNewlineTransaction(winLf.state);
+    expect(lfSpec).not.toBeNull();
+    if (lfSpec) {
+      expect(winLf.state.update(lfSpec).state.sliceDoc()).toBe("a\nb\n");
+    }
   });
 });

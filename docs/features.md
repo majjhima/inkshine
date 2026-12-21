@@ -44,10 +44,11 @@
 - **Built-in SSH & Remote Connections (`Ctrl+Shift+P` → Host: Remote Connections & SSH…):** Connect any desktop window or Android session to a remote machine running `inkshine-host` over built-in SSH (with TOFU `known_hosts`, key import, and `~/.ssh/config` `ProxyJump` support), HTTPS (Tailscale Serve), or manual SSH tunnels. Remote access is opt-in and confined to host-configured allowed folders. See [remote-hosts.md](remote-hosts.md).
 - **Android & Termux (`android/`):** Standalone mobile editing over Storage Access Framework (SAF) folders, on-device Termux loopback host (`git` + `rg` + live reload), collapsible overlay drawer, and soft-keyboard accessory toolbar. See [android.md](android.md).
 
-## Themes & Persistence
+## Themes & Saving
 
 - **Themes:** Automatically follows live [Omarchy](https://omarchy.org/) themes (`colors.toml`) on Linux, or switch to built-in **Dark** / **Light** via Command Palette.
 - **Autosave & Hot Exit:** Autosave is on by default (toggleable in the statusbar or Command Palette). Unsaved buffers, tab order, and cursor positions persist centrally in `~/.local/share/inkshine/hot-exit.json`.
+- **Trailing Newline on Save:** Non-empty files automatically end with a trailing newline before saving (preserving LF vs. CRLF line endings, and using the platform default line ending for single-line files). Opening files or switching modes still performs zero-byte mutation.
 
 ---
 

@@ -167,7 +167,7 @@ async function closeKeepsEdits(autosave) {
     await page.keyboard.type("CLOSEDIRTY");
     await page.waitForFunction(() => document.querySelectorAll(".dirty-dot").length === 1);
     await app.close();
-    const onDisk = fs.readFileSync(sample, "utf8").endsWith("CLOSEDIRTY");
+    const onDisk = fs.readFileSync(sample, "utf8").endsWith("CLOSEDIRTY\n");
     const hotExit = JSON.parse(
       fs.readFileSync(path.join(box.tmp, "data", "hot-exit.json"), "utf8"),
     );
@@ -215,7 +215,7 @@ async function lineEndingsAndBackgroundTab() {
     await page.keyboard.press("Enter");
     await page.keyboard.type("Y");
     await page.keyboard.press("Control+s");
-    const crlfKept = await waitDisk(() => fs.readFileSync(win, "utf8") === "a\r\nb\r\nZ\r\nY");
+    const crlfKept = await waitDisk(() => fs.readFileSync(win, "utf8") === "a\r\nb\r\nZ\r\nY\r\n");
 
     // bg.md is in the background; change it on disk, wait for the reload, then edit it
     fs.writeFileSync(bg, "two\n");
@@ -233,7 +233,7 @@ async function lineEndingsAndBackgroundTab() {
         () => true,
         () => false,
       );
-    const bgAutosaved = await waitDisk(() => fs.readFileSync(bg, "utf8") === "two\nQ");
+    const bgAutosaved = await waitDisk(() => fs.readFileSync(bg, "utf8") === "two\nQ\n");
     return {
       crlfKept,
       bgDirty,
@@ -1017,6 +1017,64 @@ async function externalReloadFlow() {
   }
 }
 
+// Verifies zero-byte open for missing trailing newline and trailing newline append on save.
+async function trailingNewlineFlow() {
+  const box = makeSandbox({ autosave: false });
+  const noEolFile = path.join(box.ws, "no-eol.md");
+  fs.writeFileSync(noEolFile, "no newline");
+  const app = await _electron.launch({
+    executablePath: electronBin,
+    args: launchArgs(box.ws, [noEolFile]),
+    cwd: box.ws,
+    env: box.env,
+  });
+  const ok = (p) =>
+    p.then(
+      () => true,
+      () => false,
+    );
+  const waitDisk = async (pred) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  };
+  try {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(5000);
+    await page.waitForSelector(".cm-content");
+    await page.locator('.mode-group button:has-text("Raw")').click();
+    await page.locator('.mode-group button:has-text("Read")').click();
+    await page.locator('.mode-group button:has-text("Live")').click();
+    const zeroByteBeforeSave =
+      fs.readFileSync(noEolFile, "utf8") === "no newline" &&
+      (await page.locator(".dirty-dot").count()) === 0;
+
+    await page.locator(".cm-content").focus();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.press("Control+s");
+    const trailingNewlineSaved = await waitDisk(
+      () => fs.readFileSync(noEolFile, "utf8") === "no newline\n",
+    );
+    const cleanAndLineOne = await ok(
+      page.waitForFunction(() => {
+        const status = document.querySelector(".statusbar")?.textContent ?? "";
+        return document.querySelectorAll(".dirty-dot").length === 0 && status.includes("Ln 1,");
+      }),
+    );
+
+    return {
+      zeroByteBeforeSave,
+      trailingNewlineSaved,
+      cleanAndLineOne,
+    };
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(box.tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (!electronBin) throw new Error("No Electron binary found (set INKSHINE_ELECTRON_BIN).");
   if (!fs.existsSync(mainBundle)) throw new Error(`Missing ${mainBundle}. Run "pnpm build" first.`);
@@ -1396,6 +1454,7 @@ async function main() {
     const wikilinks = await wikilinksFlow(process.env.INKSHINE_E2E_SCREENSHOT);
     const m3 = await m3GitDiffAndReviewFlow();
     const externalReload = await externalReloadFlow();
+    const trailingNewline = await trailingNewlineFlow();
     const checks = {
       noErrors: errors.length === 0,
       autoFocusedOnOpen,
@@ -1493,6 +1552,10 @@ async function main() {
       externalReload_diffViewerLive: externalReload.diffViewerUpdated,
       externalReload_deepFocusFallback: externalReload.deepFocusReloaded,
       externalReload_symlinkWorkspace: externalReload.symlinkReloaded,
+      trailingNewline_zeroByteBeforeSaveAndAppendOnSave:
+        trailingNewline.zeroByteBeforeSave &&
+        trailingNewline.trailingNewlineSaved &&
+        trailingNewline.cleanAndLineOne,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
 
@@ -1514,6 +1577,7 @@ async function main() {
             wikilinks,
             m3,
             externalReload,
+            trailingNewline,
           },
           failed,
           ms: Date.now() - started,
