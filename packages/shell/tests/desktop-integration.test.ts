@@ -8,6 +8,9 @@ import {
   CLI_SHIM_MARKER_POSIX,
   DESKTOP_ENTRY_MARKER,
   formatDesktopExecArg,
+  formatDesktopStringValue,
+  hasExpectedManagedMode,
+  renderAppImageDesktopEntry,
   syncDesktopIntegration,
 } from "../src/desktop-integration.ts";
 
@@ -34,6 +37,29 @@ describe("desktop-integration", () => {
     expect(formatDesktopExecArg('/opt/a"b/$c/100%.AppImage')).toBe(
       '"/opt/a\\"b/\\$c/100%%.AppImage"',
     );
+  });
+
+  it("escapes Desktop Entry string values and skips POSIX mode checks on win32", () => {
+    const winAppImage = "C:\\Users\\Alice\\My Apps\\Inkshine-0.2.0.AppImage";
+    expect(formatDesktopStringValue("/home/alice/Inkshine.AppImage")).toBe(
+      "/home/alice/Inkshine.AppImage",
+    );
+    expect(formatDesktopStringValue(winAppImage)).toBe(
+      "C:\\\\Users\\\\Alice\\\\My Apps\\\\Inkshine-0.2.0.AppImage",
+    );
+
+    const entry = renderAppImageDesktopEntry({
+      execPath: "C:\\Users\\Alice\\bin\\inkshine",
+      tryExecPath: winAppImage,
+      appVersion: "0.2.0",
+    });
+    expect(entry).toContain(`TryExec=${formatDesktopStringValue(winAppImage)}`);
+
+    expect(hasExpectedManagedMode(0o100666, 0o755, "win32")).toBe(true);
+    expect(hasExpectedManagedMode(0o100666, 0o644, "win32")).toBe(true);
+    expect(hasExpectedManagedMode(0o100755, 0o755, "linux")).toBe(true);
+    expect(hasExpectedManagedMode(0o100644, 0o755, "linux")).toBe(false);
+    expect(hasExpectedManagedMode(0o100644, 0o644, "darwin")).toBe(true);
   });
 
   it("installs CLI shims, icons, and desktop entry for Linux AppImage and is idempotent", async () => {
@@ -110,7 +136,7 @@ describe("desktop-integration", () => {
     const desktopContent = await fs.readFile(desktopPath, "utf8");
     expect(desktopContent).toContain(DESKTOP_ENTRY_MARKER);
     expect(desktopContent).toContain(`Exec=${formatDesktopExecArg(inkshineCli)} %F`);
-    expect(desktopContent).toContain(`TryExec=${appImagePath}`);
+    expect(desktopContent).toContain(`TryExec=${formatDesktopStringValue(appImagePath)}`);
     expect(desktopContent).toContain("X-AppImage-Version=0.2.0");
 
     // Re-running with identical inputs makes no writes
@@ -148,7 +174,9 @@ describe("desktop-integration", () => {
     expect(third.cliOutcomes[isCli]).toBe("updated");
     expect(third.desktopEntryOutcome).toBe("updated");
     expect(await fs.readFile(desktopPath, "utf8")).toContain("X-AppImage-Version=0.3.0");
-    expect(await fs.readFile(desktopPath, "utf8")).toContain(`TryExec=${nextAppImagePath}`);
+    expect(await fs.readFile(desktopPath, "utf8")).toContain(
+      `TryExec=${formatDesktopStringValue(nextAppImagePath)}`,
+    );
   });
 
   it("refuses to overwrite unmanaged pre-existing shims or desktop files", async () => {

@@ -68,6 +68,18 @@ export function formatDesktopExecArg(value: string): string {
   return `"${escaped}"`;
 }
 
+export function formatDesktopStringValue(value: string): string {
+  return value.replace(/\\/g, "\\\\");
+}
+
+export function hasExpectedManagedMode(
+  statMode: number,
+  expectedMode: number,
+  hostPlatform: NodeJS.Platform = process.platform,
+): boolean {
+  return hostPlatform === "win32" || (statMode & 0o777) === expectedMode;
+}
+
 function platformDisplayLabel(platform: NodeJS.Platform): string {
   switch (platform) {
     case "darwin":
@@ -254,7 +266,7 @@ export function renderAppImageDesktopEntry(options: {
   readonly tryExecPath: string;
   readonly appVersion: string;
 }): string {
-  const safeTryExec = options.tryExecPath.replace(/\\/g, "\\\\");
+  const safeTryExec = formatDesktopStringValue(options.tryExecPath);
   return [
     DESKTOP_ENTRY_MARKER,
     "[Desktop Entry]",
@@ -349,7 +361,7 @@ function writeManagedFileIfSafe(
   if (!existing.includes(marker)) {
     return "skipped-unmanaged";
   }
-  if (existing === content && (stat.mode & 0o777) === mode) {
+  if (existing === content && hasExpectedManagedMode(stat.mode, mode)) {
     return "unchanged";
   }
   writeFileAtomicSync(targetPath, content, mode);
