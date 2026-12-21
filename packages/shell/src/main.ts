@@ -58,6 +58,7 @@ import {
   resolveShellAppVersion,
   resolveShellDistribution,
 } from "./runtime-info.ts";
+import { type ClassifiedCliFile, planCliFileTargets } from "./workspace-resolution.ts";
 
 // Loaded via runtime require so Electron's built-in module resolves cleanly
 const electron = require("electron") as ElectronModule;
@@ -150,7 +151,46 @@ const linkIndex = new LinkIndex();
 const windowsByWebContents = new Map<number, ManagedWindow>();
 const windowsByWorkspace = new Map<string, ManagedWindow>();
 let currentSettingsCache: EditorSettings | null = null;
+let knownWorkspaceRootsCache: string[] = [];
 let stopThemeWatch: (() => void) | null = null;
+
+function samePathKey(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function rememberWorkspaceAndCache(root: string): Promise<Result<void, AppError>> {
+  const normalized = canonicalizePath(root);
+  knownWorkspaceRootsCache = [
+    normalized,
+    ...knownWorkspaceRootsCache.filter((existing) => !samePathKey(existing, normalized)),
+  ];
+  return settingsStore.rememberWorkspace(normalized);
+}
+
+function forgetWorkspaceAndCache(root: string): Promise<Result<void, AppError>> {
+  const resolved = path.resolve(root);
+  const canonical = canonicalizePath(root);
+  knownWorkspaceRootsCache = knownWorkspaceRootsCache.filter(
+    (existing) =>
+      !samePathKey(existing, root) &&
+      !samePathKey(existing, resolved) &&
+      !samePathKey(existing, canonical),
+  );
+  return settingsStore.forgetWorkspace(root);
+}
+
+async function loadKnownWorkspaceRootsCache(): Promise<void> {
+  const res = await settingsStore.loadKnownWorkspaces();
+  if (!res.ok) return;
+  const merged = [...knownWorkspaceRootsCache];
+  for (const ws of res.value) {
+    const resolved = path.resolve(ws.path);
+    if (!merged.some((existing) => samePathKey(existing, resolved))) {
+      merged.push(resolved);
+    }
+  }
+  knownWorkspaceRootsCache = merged;
+}
 
 function buildWindowConnectionState(managed?: ManagedWindow): HostConnectionState {
   const mode = managed?.connectionMode ?? "local";
@@ -214,53 +254,44 @@ function isDirectory(p: string): Promise<boolean> {
   );
 }
 
+function isDirectorySync(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function classifyTargets(
   targets: readonly string[],
   cwd: string,
 ): {
   folders: string[];
-  files: string[];
+  files: ClassifiedCliFile[];
 } {
   const folders: string[] = [];
-  const files: string[] = [];
+  const files: ClassifiedCliFile[] = [];
   for (const raw of targets) {
     if (!raw || raw.startsWith("--")) continue;
-    const abs = canonicalizePath(path.isAbsolute(raw) ? raw : path.resolve(cwd, raw));
+    const rawFilePath = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd, raw);
+    const abs = canonicalizePath(rawFilePath);
     try {
       const stat = fs.statSync(abs);
       if (stat.isDirectory()) folders.push(abs);
-      else files.push(abs);
+      else files.push({ filePath: abs, rawFilePath });
     } catch {
       // Non-existent file passed on CLI -> treat as file to open/create
-      files.push(abs);
+      files.push({ filePath: abs, rawFilePath });
     }
   }
   return { folders, files };
-}
-
-function findWindowOwningFile(filePath: string): ManagedWindow | null {
-  const resolved = canonicalizePath(filePath);
-  let best: ManagedWindow | null = null;
-  let bestLen = -1;
-  for (const [wsRoot, win] of windowsByWorkspace.entries()) {
-    const prefix = wsRoot.endsWith(path.sep) ? wsRoot : `${wsRoot}${path.sep}`;
-    if (
-      resolved.startsWith(prefix) &&
-      wsRoot.length > bestLen &&
-      !win.browserWindow.isDestroyed()
-    ) {
-      best = win;
-      bestLen = wsRoot.length;
-    }
-  }
-  return best;
 }
 
 function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]): ManagedWindow {
   const normalizedRoot = workspaceRoot ? canonicalizePath(workspaceRoot) : null;
   const normalizedInitialFiles = initialFiles.map((f) => canonicalizePath(f));
   if (normalizedRoot) {
-    void settingsStore.rememberWorkspace(normalizedRoot);
+    void rememberWorkspaceAndCache(normalizedRoot);
     const existing = windowsByWorkspace.get(normalizedRoot);
     if (existing && !existing.browserWindow.isDestroyed()) {
       existing.browserWindow.show();
@@ -419,21 +450,39 @@ function handleOpenRequest(msg: CliOpenMessage): void {
     createEditorWindow(folder, []);
   }
 
-  const orphanFiles: string[] = [];
-  for (const file of files) {
-    const owner = findWindowOwningFile(file);
-    if (owner) {
-      owner.browserWindow.show();
-      owner.browserWindow.focus();
-      owner.browserWindow.webContents.send("window:open-paths", [file]);
-    } else {
-      orphanFiles.push(file);
+  if (files.length === 0) return;
+
+  const openWorkspaceRoots: string[] = [];
+  for (const [wsRoot, win] of windowsByWorkspace.entries()) {
+    if (!win.browserWindow.isDestroyed()) {
+      openWorkspaceRoots.push(wsRoot);
     }
   }
 
-  if (orphanFiles.length > 0) {
-    const firstDir = orphanFiles[0] ? path.dirname(orphanFiles[0]) : null;
-    createEditorWindow(firstDir, orphanFiles);
+  const plan = planCliFileTargets({
+    files,
+    openWorkspaceRoots,
+    knownWorkspaceRoots: knownWorkspaceRootsCache,
+    exists: isDirectorySync,
+  });
+
+  for (const [wsRoot, groupFiles] of plan.openWindowFiles.entries()) {
+    const owner = windowsByWorkspace.get(wsRoot);
+    if (owner && !owner.browserWindow.isDestroyed()) {
+      owner.browserWindow.show();
+      owner.browserWindow.focus();
+      owner.browserWindow.webContents.send("window:open-paths", groupFiles);
+    } else {
+      createEditorWindow(wsRoot, groupFiles);
+    }
+  }
+
+  for (const [wsRoot, groupFiles] of plan.knownWorkspaceFiles.entries()) {
+    createEditorWindow(wsRoot, groupFiles);
+  }
+
+  for (const [dir, dirFiles] of plan.orphanDirFiles.entries()) {
+    createEditorWindow(dir, dirFiles);
   }
 }
 
@@ -767,7 +816,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspaces.forget", { folderPath });
     }
-    return settingsStore.forgetWorkspace(String(folderPath));
+    return forgetWorkspaceAndCache(String(folderPath));
   });
 
   ipcMain.handle("workspaces:open", async (ev, folderPath, newWindow) => {
@@ -806,7 +855,7 @@ function registerIpcHandlers(): void {
     managed.initialFiles = [];
     windowsByWorkspace.set(root, managed);
     managed.browserWindow.setTitle(`Inkshine — ${path.basename(root)}`);
-    await settingsStore.rememberWorkspace(root);
+    await rememberWorkspaceAndCache(root);
     return ok({ windowKey: managed.windowKey, workspaceRoot: root });
   });
 
@@ -1354,7 +1403,6 @@ function configureApplicationMenu(): void {
 
 if (hasSingleInstanceLock) {
   void app.whenReady().then(async () => {
-    appReady = true;
     configureApplicationMenu();
     registerAssetProtocol();
     registerIpcHandlers();
@@ -1364,6 +1412,9 @@ if (hasSingleInstanceLock) {
       currentSettingsCache = initialSettings.value;
       syncDesktopRemoteHostShim(Boolean(initialSettings.value.remoteHostEnabled));
     }
+
+    await loadKnownWorkspaceRootsCache();
+    appReady = true;
 
     if (packagedBundle) {
       try {

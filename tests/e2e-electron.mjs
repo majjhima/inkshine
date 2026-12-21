@@ -1131,6 +1131,122 @@ async function aboutDialogFlow() {
   }
 }
 
+// Verifies CLI file launch reuses the closest existing known workspace instead of creating a new one from its parent dir.
+async function cliKnownWorkspaceReuseFlow() {
+  const box = makeSandbox({ autosave: false });
+  const outerRoot = path.join(box.tmp, "outer-proj");
+  const innerRoot = path.join(outerRoot, "nested-app");
+  const deepSubDir = path.join(innerRoot, "docs", "specs");
+  const deepFile = path.join(deepSubDir, "plan.md");
+  const outerSubDir = path.join(outerRoot, "notes", "daily");
+  const outerFile = path.join(outerSubDir, "log.md");
+  fs.mkdirSync(deepSubDir, { recursive: true });
+  fs.mkdirSync(outerSubDir, { recursive: true });
+  fs.writeFileSync(deepFile, "# Nested Plan\n");
+  fs.writeFileSync(outerFile, "# Outer Log\n");
+
+  const knownPath = path.join(box.tmp, "data", "known-workspaces.json");
+  fs.writeFileSync(
+    knownPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      workspaces: [
+        { path: outerRoot, lastOpenedAt: 1000 },
+        { path: innerRoot, lastOpenedAt: 2000 },
+      ],
+    }),
+  );
+
+  const ok = (p) =>
+    p.then(
+      () => true,
+      () => false,
+    );
+  const readKnownPaths = () =>
+    JSON.parse(fs.readFileSync(knownPath, "utf8")).workspaces.map((w) => w.path);
+
+  let app1 = null;
+  let app2 = null;
+  try {
+    app1 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(deepSubDir, [deepFile]),
+      cwd: deepSubDir,
+      env: box.env,
+    });
+    const page1 = await app1.firstWindow();
+    page1.setDefaultTimeout(5000);
+    await page1.waitForSelector(".cm-content");
+    const innerFileLoaded =
+      (await ok(page1.locator(".tab-pill.active", { hasText: "plan.md" }).waitFor())) &&
+      (await ok(
+        page1.waitForFunction(() =>
+          Boolean(document.querySelector(".cm-content")?.textContent?.includes("Nested Plan")),
+        ),
+      ));
+    const innerRootCtx = await page1.evaluate(
+      () => window.__inkshineHost?.initialContext?.workspaceRoot ?? null,
+    );
+    const innerSidebarOk = await ok(
+      page1.waitForFunction(() =>
+        Boolean(document.querySelector(".sidebar-root-label")?.textContent?.includes("nested-app")),
+      ),
+    );
+    await app1.close();
+    app1 = null;
+    const knownAfterInner = readKnownPaths();
+    const innerKnownOk =
+      knownAfterInner.includes(innerRoot) && !knownAfterInner.includes(deepSubDir);
+
+    app2 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(outerSubDir, [outerFile]),
+      cwd: outerSubDir,
+      env: box.env,
+    });
+    const page2 = await app2.firstWindow();
+    page2.setDefaultTimeout(5000);
+    await page2.waitForSelector(".cm-content");
+    const outerFileLoaded =
+      (await ok(page2.locator(".tab-pill.active", { hasText: "log.md" }).waitFor())) &&
+      (await ok(
+        page2.waitForFunction(() =>
+          Boolean(document.querySelector(".cm-content")?.textContent?.includes("Outer Log")),
+        ),
+      ));
+    const outerRootCtx = await page2.evaluate(
+      () => window.__inkshineHost?.initialContext?.workspaceRoot ?? null,
+    );
+    const outerSidebarOk = await ok(
+      page2.waitForFunction(() =>
+        Boolean(document.querySelector(".sidebar-root-label")?.textContent?.includes("outer-proj")),
+      ),
+    );
+    await app2.close();
+    app2 = null;
+    const knownAfterOuter = readKnownPaths();
+    const outerKnownOk =
+      knownAfterOuter.includes(outerRoot) && !knownAfterOuter.includes(outerSubDir);
+
+    return {
+      innerFileLoaded,
+      innerRootCtx,
+      innerRootMatches: innerRootCtx === innerRoot,
+      innerSidebarOk,
+      innerKnownOk,
+      outerFileLoaded,
+      outerRootCtx,
+      outerRootMatches: outerRootCtx === outerRoot,
+      outerSidebarOk,
+      outerKnownOk,
+    };
+  } finally {
+    await app1?.close().catch(() => {});
+    await app2?.close().catch(() => {});
+    fs.rmSync(box.tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (!electronBin) throw new Error("No Electron binary found (set INKSHINE_ELECTRON_BIN).");
   if (!fs.existsSync(mainBundle)) throw new Error(`Missing ${mainBundle}. Run "pnpm build" first.`);
@@ -1512,6 +1628,7 @@ async function main() {
     const externalReload = await externalReloadFlow();
     const trailingNewline = await trailingNewlineFlow();
     const aboutDialog = await aboutDialogFlow();
+    const cliKnownWorkspaceReuse = await cliKnownWorkspaceReuseFlow();
     const checks = {
       noErrors: errors.length === 0,
       autoFocusedOnOpen,
@@ -1618,6 +1735,15 @@ async function main() {
         aboutDialog.aboutClosedOnEsc &&
         aboutDialog.aboutFromPalette &&
         aboutDialog.aboutClosedOnBtn,
+      cliKnownWorkspaceReuse_picksClosestKnownRoot:
+        cliKnownWorkspaceReuse.innerFileLoaded &&
+        cliKnownWorkspaceReuse.innerRootMatches &&
+        cliKnownWorkspaceReuse.innerSidebarOk &&
+        cliKnownWorkspaceReuse.innerKnownOk &&
+        cliKnownWorkspaceReuse.outerFileLoaded &&
+        cliKnownWorkspaceReuse.outerRootMatches &&
+        cliKnownWorkspaceReuse.outerSidebarOk &&
+        cliKnownWorkspaceReuse.outerKnownOk,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
 
@@ -1641,6 +1767,7 @@ async function main() {
             externalReload,
             trailingNewline,
             aboutDialog,
+            cliKnownWorkspaceReuse,
           },
           failed,
           ms: Date.now() - started,
