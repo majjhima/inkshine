@@ -14,6 +14,7 @@ import type {
   SshConnectResult,
   SshHostProfile,
   SshKeyInfo,
+  SshReconnectRequest,
   ThemePalette,
 } from "./schemas.ts";
 
@@ -226,6 +227,7 @@ export interface HostConnectionAdapter {
   importSshConfig?(): Promise<Result<readonly SshHostProfile[], AppError>>;
   forgetSshKnownHost?(host: string, port: number): Promise<Result<void, AppError>>;
   connectSsh?(request: SshConnectRequest): Promise<Result<SshConnectResult, AppError>>;
+  reconnectSsh?(request?: SshReconnectRequest): Promise<Result<SshConnectResult, AppError>>;
   disconnectSsh?(): Promise<Result<HostConnectionState, AppError>>;
   getSshAgentStatus?(): Promise<Result<SshAgentStatus, AppError>>;
   setSshAgentConfig?(config: {

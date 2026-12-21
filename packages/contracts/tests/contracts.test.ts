@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SETTINGS,
   EditorSettingsSchema,
+  HostConnectionStateSchema,
   HotExitTabSchema,
   ReviewCommentSchema,
   SshAgentStatusSchema,
   SshKeyInfoSchema,
+  SshReconnectRequestSchema,
   err,
   flatMapResult,
   mapResult,
@@ -160,5 +162,68 @@ describe("@inkshine/contracts", () => {
         lockOnScreenOff: false,
       }).success,
     ).toBe(false);
+  });
+
+  it("validates legacy and reconnect-enriched HostConnectionState and SshReconnectRequest schemas", () => {
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "local",
+        status: "connected",
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "ssh",
+        status: "disconnected",
+        sshTarget: "alice@dev",
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "ssh",
+        status: "disconnected",
+        sshTarget: "alice@dev:2222",
+        detail: "SSH connection lost",
+        sshProfileId: "prof-1",
+        sshReconnectAvailable: true,
+        sshDisconnectReason: "connection-lost",
+        sshKeyId: "k-1",
+        sshKeyName: "id_ed25519",
+        sshAuthRequired: "biometric",
+        sshPassphraseFallback: true,
+        sshReconnectTrigger: 3,
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "ssh",
+        status: "disconnected",
+        sshAuthRequired: "invalid-auth",
+      }).success,
+    ).toBe(false);
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "ssh",
+        status: "disconnected",
+        sshDisconnectReason: "timeout",
+      }).success,
+    ).toBe(false);
+    expect(
+      v.safeParse(HostConnectionStateSchema, {
+        mode: "ssh",
+        status: "disconnected",
+        sshReconnectTrigger: "3",
+      }).success,
+    ).toBe(false);
+
+    expect(v.safeParse(SshReconnectRequestSchema, {}).success).toBe(true);
+    expect(v.safeParse(SshReconnectRequestSchema, { passphrase: "p" }).success).toBe(true);
+    expect(
+      v.safeParse(SshReconnectRequestSchema, {
+        password: "pw",
+        trustFingerprint: "SHA256:abc",
+      }).success,
+    ).toBe(true);
+    expect(v.safeParse(SshReconnectRequestSchema, { passphrase: 123 }).success).toBe(false);
   });
 });

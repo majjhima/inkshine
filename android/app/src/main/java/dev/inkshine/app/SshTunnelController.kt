@@ -539,6 +539,9 @@ class SshTunnelController(
           closedByUs.set(true)
           cleanupAll()
         },
+        isTransportAlive = {
+          !closedByUs.get() && session.isConnected && activeChannel?.isClosed == false
+        },
       )
 
       val probe = backend.invokeRpc("context.getInitial", JSONObject())

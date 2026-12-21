@@ -22,6 +22,7 @@ class HttpHostBackend(
   private val onExternalEvent: (JSONObject) -> Unit,
   private val onConnectionLost: (String) -> Unit,
   private val onClose: (() -> Unit)? = null,
+  private val isTransportAlive: (() -> Boolean)? = null,
 ) : HostBackend {
 
   private val baseUrl = rawUrl.trimEnd('/')
@@ -35,6 +36,9 @@ class HttpHostBackend(
   override fun getWorkspaceRoot(): String? = cachedWorkspaceRoot
 
   fun checkHealth(): Boolean {
+    if (closed || isTransportAlive?.invoke() == false) {
+      return false
+    }
     return try {
       val conn = (URL("$baseUrl/api/health").openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"

@@ -7,6 +7,7 @@ import type {
   InkshineHostBridge,
   PendingCreateFileRequest,
   SshConnectRequest,
+  SshReconnectRequest,
   ThemePalette,
 } from "@inkshine/contracts";
 import type { ElectronModule } from "./electron-types.ts";
@@ -168,6 +169,8 @@ const hostBridge: InkshineHostBridge = {
       ipcRenderer.invoke("connection:forget-ssh-known-host", host, port) as never,
     connectSsh: (request: SshConnectRequest) =>
       ipcRenderer.invoke("connection:connect-ssh", request) as never,
+    reconnectSsh: (request?: SshReconnectRequest) =>
+      ipcRenderer.invoke("connection:reconnect-ssh", request ?? {}) as never,
     disconnectSsh: () => ipcRenderer.invoke("connection:disconnect-ssh") as never,
   },
 };

@@ -14,6 +14,8 @@
     PendingCreateFileRequest,
     ReviewComment,
     SearchMatch,
+    SshHostKeyChallenge,
+    SshReconnectRequest,
     ThemePalette,
     ThemePreference,
   } from "@inkshine/contracts";
@@ -36,6 +38,7 @@
     type RawLineEndingState,
     reconfigureLineEnding,
     reconfigureMode,
+    reconfigureReadOnly,
     reconfigureThemeMode,
     reconfigureVim,
     reconfigureWordWrap,
@@ -60,6 +63,7 @@
   import ReviewPanel from "./components/ReviewPanel.svelte";
   import SearchPanel from "./components/SearchPanel.svelte";
   import SettingsDialog from "./components/SettingsDialog.svelte";
+  import SshReconnectDialog from "./components/SshReconnectDialog.svelte";
   import WorkspaceSelector from "./components/WorkspaceSelector.svelte";
   import { createAndroidHostBridgeIfPresent } from "./lib/android-bridge.ts";
   import { createBrowserDemoBridge } from "./lib/demo-bridge.ts";
@@ -209,6 +213,14 @@
     status: "connected",
   });
   let connectionDialogOpen = $state(false);
+  let sshReconnectDialogOpen = $state(false);
+  let sshReconnecting = $state(false);
+  let sshReconnectError = $state<string | null>(null);
+  let sshReconnectPassphraseRequired = $state(false);
+  let sshReconnectHostKeyChallenge = $state<SshHostKeyChallenge | null>(null);
+  let sshReconnectRemoteDisabled = $state(false);
+  let lastHandledReconnectTrigger = 0;
+  let pendingAutoReconnectTrigger: number | null = null;
 
   let settings = $state<EditorSettings>({ ...DEFAULT_SETTINGS });
   let palette = $state<ThemePalette | null>(null);
@@ -319,6 +331,103 @@
 
   const activeTab = $derived(tabs.find((t) => samePath(t.filePath, activePath)) ?? null);
   const activeTextTab = $derived(activeTab?.kind === "text" ? activeTab : null);
+  const sshEditLocked = $derived(
+    connectionState.mode === "ssh" &&
+      connectionState.status !== "connected" &&
+      (tabs.length > 0 || workspaceRoot !== null),
+  );
+
+  $effect(() => {
+    const locked = sshEditLocked;
+    const view = editorView;
+    const tab = activeTextTab;
+    if (view && tab) {
+      reconfigureReadOnly(view, tab.managed, locked);
+      if (locked) {
+        view.contentDOM.blur();
+      }
+    }
+  });
+
+  function clearSshReconnectUi() {
+    sshReconnectError = null;
+    sshReconnectPassphraseRequired = false;
+    sshReconnectHostKeyChallenge = null;
+    sshReconnectRemoteDisabled = false;
+  }
+
+  function formatReconnectAppError(error: { _tag: string; cause?: string; message?: string }): string {
+    if (error._tag === "IoError" && error.cause) return error.cause;
+    if ((error._tag === "UnsupportedError" || error._tag === "ValidationError") && error.message) {
+      return error.message;
+    }
+    return `Reconnect failed: ${error._tag}`;
+  }
+
+  async function attemptSshReconnect(creds?: SshReconnectRequest) {
+    if (!hostBridge.connection?.reconnectSsh || sshReconnecting) return;
+    sshReconnecting = true;
+    clearSshReconnectUi();
+    try {
+      const res = await hostBridge.connection.reconnectSsh(creds);
+      if (!res.ok) {
+        sshReconnectError = formatReconnectAppError(res.error);
+        if (!connectionDialogOpen && sshEditLocked) {
+          sshReconnectDialogOpen = true;
+        }
+        return;
+      }
+      const outcome = res.value;
+      if (outcome.connected) {
+        sshReconnectDialogOpen = false;
+        pendingAutoReconnectTrigger = null;
+        clearSshReconnectUi();
+        return;
+      }
+      sshReconnectPassphraseRequired = Boolean(outcome.passphraseRequired);
+      sshReconnectHostKeyChallenge = outcome.hostKeyChallenge ?? null;
+      sshReconnectRemoteDisabled = Boolean(outcome.remoteHostDisabled);
+      sshReconnectError = outcome.errorMessage ?? "SSH reconnect failed.";
+      if (!connectionDialogOpen && sshEditLocked) {
+        sshReconnectDialogOpen = true;
+      }
+    } catch (cause) {
+      sshReconnectError = cause instanceof Error ? cause.message : String(cause);
+      if (!connectionDialogOpen && sshEditLocked) {
+        sshReconnectDialogOpen = true;
+      }
+    } finally {
+      sshReconnecting = false;
+    }
+  }
+
+  async function disconnectFromReconnectDialog() {
+    sshReconnectDialogOpen = false;
+    pendingAutoReconnectTrigger = null;
+    clearSshReconnectUi();
+    if (!hostBridge.connection?.disconnectSsh) return;
+    await hostBridge.connection.disconnectSsh();
+  }
+
+  function maybeRunPendingAutoReconnect() {
+    if (
+      pendingAutoReconnectTrigger === null ||
+      document.visibilityState !== "visible" ||
+      !sshEditLocked ||
+      sshReconnecting ||
+      connectionDialogOpen
+    ) {
+      return;
+    }
+    lastHandledReconnectTrigger = pendingAutoReconnectTrigger;
+    pendingAutoReconnectTrigger = null;
+    const auth = connectionState.sshAuthRequired ?? "none";
+    if (auth === "none" || auth === "biometric") {
+      void attemptSshReconnect();
+    } else if (!connectionDialogOpen) {
+      sshReconnectDialogOpen = true;
+    }
+  }
 
   let backlinks = $state<readonly Backlink[]>([]);
   let backlinksCollapsed = $state(false);
@@ -501,6 +610,10 @@
     const existing = resolveLink(target);
     if (existing) {
       await openFile(existing);
+      return;
+    }
+    if (sshEditLocked) {
+      sshReconnectDialogOpen = true;
       return;
     }
     // A missing image or other media file is not a note to create
@@ -773,7 +886,7 @@
   }
 
   function scheduleAutosave() {
-    if (!settings.autosave) return;
+    if (sshEditLocked || !settings.autosave) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
     // Saves every dirty tab, so editing another tab never cancels a pending save
     autosaveTimer = setTimeout(() => void saveDirtyTabs(), settings.autosaveDelayMs);
@@ -1191,6 +1304,7 @@
     } else {
       editorView.setState(tab.managed.state);
     }
+    reconfigureReadOnly(editorView, tab.managed, sshEditLocked);
 
     const view = editorView;
     const head = view.state.selection.main.head;
@@ -1212,6 +1326,8 @@
       }
       if (
         !isTouch &&
+        !sshEditLocked &&
+        !sshReconnectDialogOpen &&
         !paletteOpen &&
         !activeCreateRequest &&
         !creatingInDir &&
@@ -1243,6 +1359,7 @@
       doc,
       mode,
       vimEnabled: settings.vimEnabled,
+      readOnly: sshEditLocked,
       wordWrap: settings.wordWrap,
       touchMode: isTouch,
       themeMode: palette?.mode ?? "dark",
@@ -1596,6 +1713,10 @@
   }
 
   async function saveTab(filePath: string, forceOverwrite = false, quiet = false) {
+    if (sshEditLocked) {
+      if (!quiet) sshReconnectDialogOpen = true;
+      return;
+    }
     const tab = tabs.find((t): t is TextTab => t.kind === "text" && samePath(t.filePath, filePath));
     if (!tab) return;
     const expectedHash = forceOverwrite ? null : tab.savedHash;
@@ -1875,7 +1996,9 @@
         if (editorView) {
           editorView.scrollDOM.scrollTop = tab.scrollTop ?? 0;
           editorView.scrollDOM.scrollLeft = tab.scrollLeft ?? 0;
-          editorView.focus();
+          if (!sshEditLocked && !sshReconnectDialogOpen) {
+            editorView.focus();
+          }
         }
       });
     }
@@ -1895,6 +2018,10 @@
   }
 
   function normalizeActiveLineEnding(target: LineEnding) {
+    if (sshEditLocked) {
+      sshReconnectDialogOpen = true;
+      return;
+    }
     const tab = activeTextTab;
     if (!tab) return;
     const isActiveView = samePath(activePath, tab.filePath) && editorView !== null;
@@ -1967,6 +2094,10 @@
   let createSubmitted = false;
 
   function startCreateFileIn(dirPath: string | null) {
+    if (sshEditLocked) {
+      sshReconnectDialogOpen = true;
+      return;
+    }
     if (!dirPath) {
       flashStatus("Open a folder first to create files.");
       return;
@@ -1980,6 +2111,11 @@
   }
 
   async function submitCreateFile(dirPath: string, relativeName: string) {
+    if (sshEditLocked) {
+      creatingInDir = null;
+      sshReconnectDialogOpen = true;
+      return;
+    }
     if (createSubmitted) return;
     createSubmitted = true;
     creatingInDir = null;
@@ -2016,6 +2152,10 @@
 
   async function submitRenameNode(node: FileTreeNode, newName: string) {
     renamingPath = null;
+    if (sshEditLocked) {
+      sshReconnectDialogOpen = true;
+      return;
+    }
     const trimmed = newName.trim();
     if (!trimmed || trimmed === node.name) return;
     const nextAbs = joinPath(dirname(node.path), trimmed);
@@ -2102,6 +2242,10 @@
 
   async function confirmTrashNode(node: FileTreeNode) {
     confirmingTrashPath = null;
+    if (sshEditLocked) {
+      sshReconnectDialogOpen = true;
+      return;
+    }
     const res = await hostBridge.workspace.trashPath(node.path);
     if (!res.ok) {
       flashStatus(`Trash failed: ${res.error._tag}`);
@@ -2512,6 +2656,10 @@
     touchMq.addEventListener("change", syncLayoutMedia);
 
     const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        maybeRunPendingAutoReconnect();
+        return;
+      }
       if (
         document.visibilityState === "hidden" &&
         (hostBridge.windowControls.platform === "android" ||
@@ -2537,6 +2685,10 @@
       }
       if (connectionDialogOpen) {
         connectionDialogOpen = false;
+        return true;
+      }
+      if (sshReconnectDialogOpen) {
+        sshReconnectDialogOpen = false;
         return true;
       }
       if (tabOverflowMenuOpen) {
@@ -2610,6 +2762,7 @@
 
         const initialConn = await hostBridge.connection.getState();
         connectionState = initialConn;
+        lastHandledReconnectTrigger = initialConn.sshReconnectTrigger ?? 0;
         windowKeyByHostRoot.set(`${connHostKey(initialConn)}|${workspaceRoot ?? ""}`, windowKey);
         let lastConnectedHostKey = initialConn.status === "connected" ? connHostKey(initialConn) : "";
         unsubConnection = hostBridge.connection.onStateChange((nextConn) => {
@@ -2618,11 +2771,16 @@
           if (!initializedConn) return;
 
           const nextHostKey = connHostKey(nextConn);
-          if (
-            nextConn.status === "disconnected" &&
+          const isIntentionalSshDisconnect =
             nextConn.mode === "ssh" &&
-            lastConnectedHostKey.startsWith("ssh|")
-          ) {
+            nextConn.status === "disconnected" &&
+            (nextConn.sshDisconnectReason === "intentional" ||
+              (nextConn.sshDisconnectReason !== "connection-lost" &&
+                !nextConn.sshReconnectAvailable));
+          if (isIntentionalSshDisconnect && lastConnectedHostKey.startsWith("ssh|")) {
+            sshReconnectDialogOpen = false;
+            pendingAutoReconnectTrigger = null;
+            clearSshReconnectUi();
             const hasDirty = tabs.some((t) => t.dirty);
             if (hasDirty) {
               void saveSessionNow();
@@ -2638,8 +2796,71 @@
             return;
           }
 
+          if (
+            nextConn.mode === "ssh" &&
+            nextConn.status !== "connected" &&
+            nextConn.sshDisconnectReason === "connection-lost"
+          ) {
+            if (tabs.length > 0) {
+              void saveSessionNow();
+            }
+            const hasOpenContext = tabs.length > 0 || workspaceRoot !== null;
+            if (hasOpenContext && !connectionDialogOpen && nextConn.status !== "connecting") {
+              sshReconnectDialogOpen = true;
+            }
+            const nextTrigger = nextConn.sshReconnectTrigger ?? 0;
+            if (nextTrigger > lastHandledReconnectTrigger) {
+              if (sshReconnecting) {
+                lastHandledReconnectTrigger = nextTrigger;
+              } else {
+                pendingAutoReconnectTrigger = nextTrigger;
+                maybeRunPendingAutoReconnect();
+              }
+            }
+            return;
+          }
+
+          const isSameHostReconnect =
+            nextConn.status === "connected" &&
+            prevStatus !== "connected" &&
+            nextHostKey === lastConnectedHostKey;
+          if (isSameHostReconnect) {
+            sshReconnectDialogOpen = false;
+            pendingAutoReconnectTrigger = null;
+            clearSshReconnectUi();
+            const epoch = workspaceEpoch;
+            void (async () => {
+              const nextRoot = await hostBridge.workspace.getWorkspaceRoot();
+              if (epoch !== workspaceEpoch) return;
+              if (nextRoot && !samePath(nextRoot, workspaceRoot)) {
+                workspaceRoot = nextRoot;
+              }
+              await refreshWorkspaceTree();
+              void refreshGitAndReviews();
+              scheduleOpenTabsSync(0);
+              if (
+                settings.autosave &&
+                tabs.some(
+                  (t) =>
+                    t.kind === "text" &&
+                    t.dirty &&
+                    t.conflictDiskContent === null &&
+                    !t.deletedOnDisk,
+                )
+              ) {
+                scheduleAutosave();
+              }
+            })();
+            return;
+          }
+
           const connectedHostChanged =
             nextConn.status === "connected" && nextHostKey !== lastConnectedHostKey;
+          if (connectedHostChanged) {
+            sshReconnectDialogOpen = false;
+            pendingAutoReconnectTrigger = null;
+            clearSshReconnectUi();
+          }
           const prevSavePromise =
             connectedHostChanged && tabs.length > 0 ? saveSessionNow() : null;
           if (connectedHostChanged) {
@@ -2805,6 +3026,7 @@
     }
   }}
   onfocus={() => {
+    if (sshEditLocked) return;
     if (!workspaceRoot && pendingCreateQueue.length > 0) return;
     scheduleTreeRefresh(200);
     scheduleGitRefresh(250);
@@ -3267,6 +3489,10 @@
                   onSubmitCreate={(dir, name) => void submitCreateFile(dir, name)}
                   onCancelCreate={() => (creatingInDir = null)}
                   onStartRename={(n) => {
+                    if (sshEditLocked) {
+                      sshReconnectDialogOpen = true;
+                      return;
+                    }
                     creatingInDir = null;
                     confirmingTrashPath = null;
                     renamingPath = n.path;
@@ -3274,6 +3500,10 @@
                   onSubmitRename={(n, nextName) => void submitRenameNode(n, nextName)}
                   onCancelRename={() => (renamingPath = null)}
                   onRequestTrash={(n) => {
+                    if (sshEditLocked) {
+                      sshReconnectDialogOpen = true;
+                      return;
+                    }
                     creatingInDir = null;
                     renamingPath = null;
                     confirmingTrashPath = n.path;
@@ -3365,6 +3595,35 @@
     {/if}
 
     <main class="editor-area">
+      {#if sshEditLocked}
+        <div class="ssh-lock-banner" role="alert">
+          <span class="ssh-lock-msg">
+            SSH disconnected ({connectionState.sshTarget ?? "SSH"}) — file is read-only until reconnected
+          </span>
+          <div class="deleted-actions">
+            <button
+              type="button"
+              class="btn-primary"
+              onclick={() => {
+                sshReconnectDialogOpen = true;
+              }}
+            >
+              Reconnect
+            </button>
+            <button
+              type="button"
+              class="btn-secondary"
+              onclick={() => {
+                sshReconnectDialogOpen = false;
+                connectionDialogOpen = true;
+              }}
+            >
+              Host &amp; Storage…
+            </button>
+          </div>
+        </div>
+      {/if}
+
       {#if pendingCloseTab}
         <div class="close-confirm-banner" role="alert">
           <span class="close-confirm-msg">
@@ -3587,6 +3846,10 @@
           mode={activeTextTab.mode}
           vimEnabled={settings.vimEnabled}
           dirty={activeTextTab.dirty}
+          locked={sshEditLocked}
+          onLockedAction={() => {
+            sshReconnectDialogOpen = true;
+          }}
           onSave={() => {
             if (activePath) void saveTab(activePath);
           }}
@@ -3659,7 +3922,9 @@
               : connectionState.mode === "termux"
                 ? "Termux"
                 : connectionState.mode === "ssh"
-                  ? "SSH"
+                  ? sshEditLocked
+                    ? "SSH (Locked)"
+                    : "SSH"
                   : "Remote"}
         </button>
       {/if}
@@ -3766,6 +4031,25 @@
       onOpenWorkspace={(folder) => void openWorkspace(folder, false)}
       onPickSafFolder={() => void openWorkspace(null, false)}
       onClose={() => (connectionDialogOpen = false)}
+    />
+
+    <SshReconnectDialog
+      open={sshReconnectDialogOpen && sshEditLocked && !connectionDialogOpen}
+      {connectionState}
+      busy={sshReconnecting}
+      errorMessage={sshReconnectError}
+      passphraseRequired={sshReconnectPassphraseRequired}
+      hostKeyChallenge={sshReconnectHostKeyChallenge}
+      remoteHostDisabled={sshReconnectRemoteDisabled}
+      onReconnect={attemptSshReconnect}
+      onOpenHostSettings={() => {
+        sshReconnectDialogOpen = false;
+        connectionDialogOpen = true;
+      }}
+      onDisconnect={() => void disconnectFromReconnectDialog()}
+      onViewReadOnly={() => {
+        sshReconnectDialogOpen = false;
+      }}
     />
   {/if}
 
@@ -4065,7 +4349,8 @@
     font-size: 12px;
   }
   .deleted-banner,
-  .close-confirm-banner {
+  .close-confirm-banner,
+  .ssh-lock-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -4078,7 +4363,8 @@
     background: color-mix(in srgb, var(--ink-red) 15%, var(--ink-surface));
     border-bottom: 1px solid var(--ink-red);
   }
-  .close-confirm-banner {
+  .close-confirm-banner,
+  .ssh-lock-banner {
     background: color-mix(in srgb, var(--ink-yellow, var(--ink-accent)) 15%, var(--ink-surface));
     border-bottom: 1px solid var(--ink-yellow, var(--ink-accent));
   }

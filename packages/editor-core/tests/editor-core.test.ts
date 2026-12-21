@@ -22,6 +22,7 @@ import {
   parseMarkdownTable,
   parseStandaloneImageLine,
   reconfigureLineEnding,
+  reconfigureReadOnly,
   resolveLineEndingFor,
   splitTableRowWithOffsets,
   textOf,
@@ -504,5 +505,114 @@ describe("@inkshine/editor-core line-ending detection and normalization", () => 
     });
     expect(crlfKept.state.sliceDoc()).toBe("a\r\nb\r\n");
     expect(getStateLineEnding(crlfKept.state)).toBe("\r\n");
+  });
+});
+
+describe("@inkshine/editor-core read-only lock", () => {
+  it("blocks edits via dispatch and helpers when initialized readOnly: true while preserving CRLF bytes", async () => {
+    const doc = "line1\r\nline2\r\n";
+    const managed = await createManagedEditorState({
+      filePath: "locked.md",
+      doc,
+      mode: "wysiwyg",
+      vimEnabled: false,
+      readOnly: true,
+      themeMode: "dark",
+    });
+
+    let current = managed.state;
+    const target = {
+      get state() {
+        return current;
+      },
+      dispatch(spec: Transaction | TransactionSpec) {
+        current = spec instanceof Transaction ? spec.state : current.update(spec).state;
+      },
+    };
+
+    expect(current.readOnly).toBe(true);
+    expect(current.facet(EditorView.editable)).toBe(false);
+    expect(current.sliceDoc()).toBe(doc);
+
+    target.dispatch({ changes: { from: 0, to: 0, insert: "X" } });
+    expect(current.sliceDoc()).toBe(doc);
+
+    insertOrWrapSelection(target, "**", "**");
+    expect(current.sliceDoc()).toBe(doc);
+
+    insertLinePrefix(target, "# ");
+    expect(current.sliceDoc()).toBe(doc);
+  });
+
+  it.each(["wysiwyg", "raw"] as const)(
+    "toggles read-only lock in %s mode without mutating bytes or mode",
+    async (mode) => {
+      const doc = "# Heading\n\nBody text.\n";
+      const managed = await createManagedEditorState({
+        filePath: "note.md",
+        doc,
+        mode,
+        vimEnabled: false,
+        themeMode: "dark",
+      });
+
+      let current = managed.state;
+      const target = {
+        get state() {
+          return current;
+        },
+        dispatch(spec: Transaction | TransactionSpec) {
+          current = spec instanceof Transaction ? spec.state : current.update(spec).state;
+        },
+      };
+
+      expect(current.readOnly).toBe(false);
+      expect(current.facet(EditorView.editable)).toBe(true);
+
+      reconfigureReadOnly(target, managed, true);
+      expect(current.readOnly).toBe(true);
+      expect(current.facet(EditorView.editable)).toBe(false);
+      target.dispatch({ changes: { from: 0, to: 0, insert: "BLOCKED" } });
+      expect(current.sliceDoc()).toBe(doc);
+
+      reconfigureReadOnly(target, managed, false);
+      expect(current.readOnly).toBe(false);
+      expect(current.facet(EditorView.editable)).toBe(true);
+      target.dispatch({ changes: { from: doc.length, to: doc.length, insert: "ok" } });
+      expect(current.sliceDoc()).toBe(`${doc}ok`);
+    },
+  );
+
+  it("keeps reading mode read-only after unlocking readOnlyCompartment", async () => {
+    const doc = "# Read\n\nOnly.\n";
+    const managed = await createManagedEditorState({
+      filePath: "read.md",
+      doc,
+      mode: "reading",
+      vimEnabled: false,
+      themeMode: "dark",
+    });
+
+    let current = managed.state;
+    const target = {
+      get state() {
+        return current;
+      },
+      dispatch(spec: Transaction | TransactionSpec) {
+        current = spec instanceof Transaction ? spec.state : current.update(spec).state;
+      },
+    };
+
+    reconfigureReadOnly(target, managed, true);
+    expect(current.readOnly).toBe(true);
+    expect(current.facet(EditorView.editable)).toBe(false);
+
+    reconfigureReadOnly(target, managed, false);
+    expect(current.readOnly).toBe(true);
+    expect(current.facet(EditorView.editable)).toBe(false);
+    expect(editorIndentTab(target)).toBe(false);
+    insertOrWrapSelection(target, "**", "**");
+    insertLinePrefix(target, "- ");
+    expect(current.sliceDoc()).toBe(doc);
   });
 });

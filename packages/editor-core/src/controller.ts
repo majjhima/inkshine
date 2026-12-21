@@ -63,6 +63,7 @@ export interface DocumentStateOptions {
   readonly doc: string;
   readonly mode: EditorMode;
   readonly vimEnabled: boolean;
+  readonly readOnly?: boolean;
   readonly wordWrap?: boolean;
   readonly touchMode?: boolean;
   readonly themeMode: "dark" | "light";
@@ -85,6 +86,7 @@ export interface ManagedEditorState {
   readonly touchMode: boolean;
   readonly lineEndingCompartment: Compartment;
   readonly modeCompartment: Compartment;
+  readonly readOnlyCompartment: Compartment;
   readonly vimCompartment: Compartment;
   readonly selectionCompartment: Compartment;
   readonly themeModeCompartment: Compartment;
@@ -100,6 +102,18 @@ function buildWordWrapExtension(enabled: boolean): Extension {
   return enabled
     ? EditorView.lineWrapping
     : EditorView.theme({ ".cm-content": { maxWidth: "none" } });
+}
+
+export function buildReadOnlyExtension(readOnly: boolean): Extension {
+  return readOnly
+    ? [
+        EditorState.readOnly.of(true),
+        EditorView.editable.of(false),
+        EditorState.transactionFilter.of((tr) =>
+          tr.docChanged && !tr.annotation(Transaction.remote) ? [] : tr,
+        ),
+      ]
+    : [];
 }
 
 function buildModeExtensions(mode: EditorMode, isMd: boolean): Extension {
@@ -149,6 +163,7 @@ export async function createManagedEditorState(
   const touchMode = Boolean(options.touchMode);
   const lineEndingCompartment = new Compartment();
   const modeCompartment = new Compartment();
+  const readOnlyCompartment = new Compartment();
   const vimCompartment = new Compartment();
   const selectionCompartment = new Compartment();
   const themeModeCompartment = new Compartment();
@@ -223,6 +238,7 @@ export async function createManagedEditorState(
       isMd ? wikilinkExtensions(options.wikilinks) : [],
       languageExt,
       modeCompartment.of(buildModeExtensions(options.mode, isMd)),
+      readOnlyCompartment.of(buildReadOnlyExtension(Boolean(options.readOnly))),
       updateListener,
     ],
   });
@@ -234,6 +250,7 @@ export async function createManagedEditorState(
     touchMode,
     lineEndingCompartment,
     modeCompartment,
+    readOnlyCompartment,
     vimCompartment,
     selectionCompartment,
     themeModeCompartment,
@@ -258,6 +275,16 @@ export function reconfigureMode(
 ): void {
   view.dispatch({
     effects: managed.modeCompartment.reconfigure(buildModeExtensions(mode, managed.isMarkdown)),
+  });
+}
+
+export function reconfigureReadOnly(
+  view: EditorDispatchTarget,
+  managed: ManagedEditorState,
+  readOnly: boolean,
+): void {
+  view.dispatch({
+    effects: managed.readOnlyCompartment.reconfigure(buildReadOnlyExtension(readOnly)),
   });
 }
 
@@ -541,6 +568,7 @@ export function sendVimKeyOrInsert(view: EditorView, key: string): boolean {
       return false;
     }
   }
+  if (view.state.readOnly) return false;
   view.dispatch(view.state.replaceSelection(key));
   return true;
 }
@@ -550,6 +578,7 @@ export function insertOrWrapSelection(
   prefix: string,
   suffix = "",
 ): void {
+  if (target.state.readOnly) return;
   const { from, to } = target.state.selection.main;
   if (from !== to) {
     const selected = target.state.sliceDoc(from, to);
@@ -573,6 +602,7 @@ export function insertOrWrapSelection(
 }
 
 export function insertLinePrefix(target: EditorDispatchTarget, prefix: string): void {
+  if (target.state.readOnly) return;
   const head = target.state.selection.main.head;
   const line = target.state.doc.lineAt(head);
   const text = line.text;

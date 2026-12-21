@@ -86,6 +86,12 @@ export const SshConnectRequestSchema = v.object({
 });
 export type SshConnectRequest = v.InferOutput<typeof SshConnectRequestSchema>;
 
+export const SshAuthRequiredSchema = v.picklist(["none", "biometric", "passphrase", "password"]);
+export type SshAuthRequired = v.InferOutput<typeof SshAuthRequiredSchema>;
+
+export const SshDisconnectReasonSchema = v.picklist(["intentional", "connection-lost"]);
+export type SshDisconnectReason = v.InferOutput<typeof SshDisconnectReasonSchema>;
+
 export const HostConnectionStatusSchema = v.picklist([
   "disconnected",
   "connecting",
@@ -100,10 +106,25 @@ export const HostConnectionStateSchema = v.object({
   serverUrl: v.optional(v.string()),
   detail: v.optional(v.string()),
   sshTarget: v.optional(v.string()),
+  sshProfileId: v.optional(v.string()),
+  sshReconnectAvailable: v.optional(v.boolean()),
+  sshDisconnectReason: v.optional(SshDisconnectReasonSchema),
+  sshKeyId: v.optional(v.string()),
+  sshKeyName: v.optional(v.string()),
+  sshAuthRequired: v.optional(SshAuthRequiredSchema),
+  sshPassphraseFallback: v.optional(v.boolean()),
+  sshReconnectTrigger: v.optional(v.number()),
   termuxInstalled: v.optional(v.boolean()),
   termuxPermissionGranted: v.optional(v.boolean()),
 });
 export type HostConnectionState = v.InferOutput<typeof HostConnectionStateSchema>;
+
+export const SshReconnectRequestSchema = v.object({
+  passphrase: v.optional(v.string()),
+  password: v.optional(v.string()),
+  trustFingerprint: v.optional(v.string()),
+});
+export type SshReconnectRequest = v.InferOutput<typeof SshReconnectRequestSchema>;
 
 export const SshConnectResultSchema = v.object({
   state: HostConnectionStateSchema,

@@ -20,13 +20,25 @@
     mode: EditorMode;
     vimEnabled: boolean;
     dirty: boolean;
+    locked?: boolean;
+    onLockedAction?: () => void;
     onSave: () => void;
     onCycleMode: () => void;
     onSetMode?: (mode: EditorMode) => void;
   }
 
-  let { view, isMarkdown, mode, vimEnabled, dirty, onSave, onCycleMode, onSetMode }: Props =
-    $props();
+  let {
+    view,
+    isMarkdown,
+    mode,
+    vimEnabled,
+    dirty,
+    locked = false,
+    onLockedAction,
+    onSave,
+    onCycleMode,
+    onSetMode,
+  }: Props = $props();
 
   function keepFocus(event: PointerEvent) {
     event.preventDefault();
@@ -35,6 +47,23 @@
   function withView(fn: (v: EditorView) => void) {
     if (!view) return;
     fn(view);
+  }
+
+  function withEditableView(fn: (v: EditorView) => void) {
+    if (locked) {
+      onLockedAction?.();
+      return;
+    }
+    if (!view) return;
+    fn(view);
+  }
+
+  function handleSaveClick() {
+    if (locked) {
+      onLockedAction?.();
+      return;
+    }
+    onSave();
   }
 </script>
 
@@ -84,10 +113,11 @@
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="tab"
       aria-label="Indent"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => editorIndentTab(v))}
+      onclick={() => withEditableView((v) => editorIndentTab(v))}
     >
       Tab
     </button>
@@ -137,20 +167,22 @@
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="vim-colon"
         aria-label="Vim command"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => sendVimKeyOrInsert(v, ":"))}
+        onclick={() => withEditableView((v) => sendVimKeyOrInsert(v, ":"))}
       >
         :
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="vim-slash"
         aria-label="Vim search"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => sendVimKeyOrInsert(v, "/"))}
+        onclick={() => withEditableView((v) => sendVimKeyOrInsert(v, "/"))}
       >
         /
       </button>
@@ -159,20 +191,22 @@
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="undo"
       aria-label="Undo"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => editorUndo(v))}
+      onclick={() => withEditableView((v) => editorUndo(v))}
     >
       ↶
     </button>
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="redo"
       aria-label="Redo"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => editorRedo(v))}
+      onclick={() => withEditableView((v) => editorRedo(v))}
     >
       ↷
     </button>
@@ -181,10 +215,11 @@
       type="button"
       class="tb-btn"
       class:dirty
+      class:locked-btn={locked}
       data-action="save"
       aria-label="Save file"
       onpointerdown={keepFocus}
-      onclick={onSave}
+      onclick={handleSaveClick}
     >
       Save
     </button>
@@ -214,60 +249,66 @@
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-heading"
         aria-label="Cycle heading"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertLinePrefix(v, "# "))}
+        onclick={() => withEditableView((v) => insertLinePrefix(v, "# "))}
       >
         #
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-task"
         aria-label="Toggle task checkbox"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertLinePrefix(v, "- [ ] "))}
+        onclick={() => withEditableView((v) => insertLinePrefix(v, "- [ ] "))}
       >
         ☐
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-bold"
         aria-label="Bold"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertOrWrapSelection(v, "**", "**"))}
+        onclick={() => withEditableView((v) => insertOrWrapSelection(v, "**", "**"))}
       >
         **
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-code"
         aria-label="Inline code"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertOrWrapSelection(v, "`", "`"))}
+        onclick={() => withEditableView((v) => insertOrWrapSelection(v, "`", "`"))}
       >
         `
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-fence"
         aria-label="Code block"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertOrWrapSelection(v, "```\n", "\n```"))}
+        onclick={() => withEditableView((v) => insertOrWrapSelection(v, "```\n", "\n```"))}
       >
         ```
       </button>
       <button
         type="button"
         class="tb-btn"
+        class:locked-btn={locked}
         data-action="md-wikilink"
         aria-label="Wikilink"
         onpointerdown={keepFocus}
-        onclick={() => withView((v) => insertOrWrapSelection(v, "[[", "]]"))}
+        onclick={() => withEditableView((v) => insertOrWrapSelection(v, "[[", "]]"))}
       >
         [[]]
       </button>
@@ -276,30 +317,33 @@
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="pipe"
       aria-label="Pipe"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => insertOrWrapSelection(v, "|"))}
+      onclick={() => withEditableView((v) => insertOrWrapSelection(v, "|"))}
     >
       |
     </button>
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="parens"
       aria-label="Parentheses"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => insertOrWrapSelection(v, "(", ")"))}
+      onclick={() => withEditableView((v) => insertOrWrapSelection(v, "(", ")"))}
     >
       ()
     </button>
     <button
       type="button"
       class="tb-btn"
+      class:locked-btn={locked}
       data-action="braces"
       aria-label="Braces"
       onpointerdown={keepFocus}
-      onclick={() => withView((v) => insertOrWrapSelection(v, "{", "}"))}
+      onclick={() => withEditableView((v) => insertOrWrapSelection(v, "{", "}"))}
     >
       {"{}"}
     </button>
@@ -384,5 +428,8 @@
     background: color-mix(in srgb, var(--ink-accent) 22%, transparent);
     color: var(--ink-accent);
     font-weight: 700;
+  }
+  .tb-btn.locked-btn {
+    opacity: 0.48;
   }
 </style>

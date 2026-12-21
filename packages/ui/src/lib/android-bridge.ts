@@ -12,6 +12,7 @@ import {
   type SshConnectResult,
   type SshHostProfile,
   type SshKeyInfo,
+  type SshReconnectRequest,
   type ThemePalette,
   err,
 } from "@inkshine/contracts";
@@ -304,6 +305,8 @@ export function createAndroidHostBridge(
         callResult<void>("connection.forgetSshKnownHost", { host, port }),
       connectSsh: (request: SshConnectRequest) =>
         callResult<SshConnectResult>("connection.connectSsh", { request }),
+      reconnectSsh: (request?: SshReconnectRequest) =>
+        callResult<SshConnectResult>("connection.reconnectSsh", { request: request ?? {} }),
       disconnectSsh: () => callResult<HostConnectionState>("connection.disconnectSsh"),
       getSshAgentStatus: () => callResult<SshAgentStatus>("connection.getSshAgentStatus"),
       setSshAgentConfig: (config) =>

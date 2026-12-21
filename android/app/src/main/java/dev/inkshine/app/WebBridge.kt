@@ -12,6 +12,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class WebBridge(
   private val context: Context,
@@ -43,6 +46,7 @@ class WebBridge(
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val configLock = Any()
+  private val sshStateLock = Any()
   private val biometricPromptRequiredKeys = Collections.synchronizedSet(mutableSetOf<String>())
   @Volatile private var destroyed = false
 
@@ -50,6 +54,14 @@ class WebBridge(
   @Volatile private var httpBackend: HttpHostBackend? = null
   @Volatile private var connectionStatus: String = "connected"
   @Volatile private var connectionDetail: String? = null
+  @Volatile private var lastSshConnectParams: SshConnectParams? = null
+  @Volatile private var lastSshProfileId: String? = null
+  @Volatile private var lastSshWorkspace: String? = null
+  @Volatile private var sshDisconnectIntentional: Boolean = false
+  @Volatile private var sshDisconnectReason: String? = null
+  @Volatile private var lastBiometricPromptEndedAtMs: Long = 0L
+  private val sshReconnectTrigger = AtomicInteger(0)
+  private val reconnectInFlight = AtomicBoolean(false)
   @Volatile private var currentSettings: JSONObject = storage.loadSettings()
   @Volatile private var initialFilesToOpen: List<String> = emptyList()
   @Volatile private var initialSafeInsets: JSONObject = JSONObject().apply {
@@ -101,15 +113,43 @@ class WebBridge(
         }
       }
       "ssh" -> scope.launch {
+        if (sshDisconnectIntentional || reconnectInFlight.get() || connectionStatus == "connecting") {
+          return@launch
+        }
+        if (System.currentTimeMillis() - lastBiometricPromptEndedAtMs < 1500L) {
+          return@launch
+        }
         val current = httpBackend
         if (current != null && current.checkHealth()) {
           current.reconnectEventsNow()
-        } else if (connectionStatus == "connected") {
-          httpBackend?.close()
-          httpBackend = null
-          connectionStatus = "disconnected"
-          connectionDetail = "SSH session ended while app was in background. Tap Connect to resume."
-          emitConnectionState()
+        } else {
+          var staleToClose: HttpHostBackend? = null
+          var shouldEmit = false
+          synchronized(sshStateLock) {
+            if (
+              !sshDisconnectIntentional &&
+              !reconnectInFlight.get() &&
+              connectionStatus != "connecting" &&
+              System.currentTimeMillis() - lastBiometricPromptEndedAtMs >= 1500L
+            ) {
+              if (httpBackend === current && current != null) {
+                lastSshWorkspace = current.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: lastSshWorkspace
+                httpBackend = null
+                staleToClose = current
+              }
+              if (httpBackend == null && resolveReconnectParams() != null) {
+                connectionStatus = "disconnected"
+                sshDisconnectReason = "connection-lost"
+                connectionDetail = "SSH session ended while app was in background. Reconnect to continue."
+                sshReconnectTrigger.incrementAndGet()
+                shouldEmit = true
+              }
+            }
+          }
+          staleToClose?.close()
+          if (shouldEmit) {
+            emitConnectionState()
+          }
         }
       }
       "remote" -> scope.launch {
@@ -139,6 +179,9 @@ class WebBridge(
   }
 
   fun openAssetStream(docPath: String, relativeAsset: String): HostAssetResponse? {
+    if (connectionConfig.mode == "ssh" && httpBackend == null) {
+      return null
+    }
     return activeBackend().openAssetStream(docPath, relativeAsset)
   }
 
@@ -184,10 +227,14 @@ class WebBridge(
     var prompted = false
     if (biometricPromptRequiredKeys.contains(keyId)) {
       prompted = true
-      val authed = hostCallbacks.authenticateBiometric(
-        "Unlock SSH key",
-        "Authenticate to unlock '${meta.name}'",
-      )
+      val authed = try {
+        hostCallbacks.authenticateBiometric(
+          "Unlock SSH key",
+          "Authenticate to unlock '${meta.name}'",
+        )
+      } finally {
+        lastBiometricPromptEndedAtMs = System.currentTimeMillis()
+      }
       if (!authed) {
         return false to "Biometric authentication canceled."
       }
@@ -201,10 +248,14 @@ class WebBridge(
         if (prompted) {
           return false to "Biometric authentication required to unlock '${meta.name}'."
         }
-        val authed = hostCallbacks.authenticateBiometric(
-          "Unlock SSH key",
-          "Authenticate to unlock '${meta.name}'",
-        )
+        val authed = try {
+          hostCallbacks.authenticateBiometric(
+            "Unlock SSH key",
+            "Authenticate to unlock '${meta.name}'",
+          )
+        } finally {
+          lastBiometricPromptEndedAtMs = System.currentTimeMillis()
+        }
         if (!authed) {
           return false to "Biometric authentication canceled."
         }
@@ -329,11 +380,14 @@ class WebBridge(
       "workspaces.list" -> listWorkspacesForActiveMode()
       "workspaces.forget" -> {
         val fp = params.optString("folderPath")
-        if (connectionConfig.mode == "local-saf" || httpBackend == null) {
+        val http = httpBackend
+        if (connectionConfig.mode == "ssh" && http == null) {
+          RpcResults.ioError("ssh", "SSH connection is disconnected. Reconnect to continue.")
+        } else if (connectionConfig.mode == "local-saf" || http == null) {
           storage.forgetWorkspace(fp)
           RpcResults.ok(null)
         } else {
-          httpBackend!!.invokeRpc(method, params)
+          http.invokeRpc(method, params)
         }
       }
       "connection.getState" -> buildConnectionStateJson()
@@ -348,8 +402,15 @@ class WebBridge(
         null
       }
       "connection.useLocalSaf" -> {
-        httpBackend?.close()
-        httpBackend = null
+        val prevBackend = synchronized(sshStateLock) {
+          val prev = httpBackend
+          httpBackend = null
+          sshDisconnectIntentional = true
+          sshDisconnectReason = "intentional"
+          lastSshWorkspace = null
+          prev
+        }
+        prevBackend?.close()
         connectionConfig = connectionConfig.copy(mode = "local-saf")
         storage.saveConnectionConfig(connectionConfig)
         connectionStatus = "connected"
@@ -722,21 +783,59 @@ class WebBridge(
         val reqObj = params.optJSONObject("request") ?: params
         connectSshInternal(reqObj)
       }
+      "connection.reconnectSsh" -> {
+        val reqObj = params.optJSONObject("request") ?: params
+        reconnectSshInternal(reqObj)
+      }
       "connection.disconnectSsh" -> {
-        httpBackend?.close()
-        httpBackend = null
+        val prevBackend = synchronized(sshStateLock) {
+          val prev = httpBackend
+          httpBackend = null
+          sshDisconnectIntentional = true
+          sshDisconnectReason = "intentional"
+          lastSshWorkspace = null
+          prev
+        }
+        prevBackend?.close()
         connectionStatus = "disconnected"
         connectionDetail = null
         val state = buildConnectionStateJson()
         emitConnectionState()
         RpcResults.ok(state)
       }
-      else -> activeBackend().invokeRpc(method, params)
+      else -> {
+        val http = httpBackend
+        if (connectionConfig.mode == "ssh" && http == null) {
+          when (method) {
+            "git.isRepo" -> false
+            "workspace.getRoot" -> null
+            else -> RpcResults.ioError("ssh", "SSH connection is disconnected. Reconnect to continue.")
+          }
+        } else {
+          val result = activeBackend().invokeRpc(method, params)
+          if (
+            connectionConfig.mode == "ssh" &&
+            method == "workspaces.open" &&
+            result is JSONObject &&
+            result.optBoolean("ok")
+          ) {
+            val openedRoot = http?.getWorkspaceRoot()?.takeIf { it.isNotBlank() }
+              ?: result.optJSONObject("value")?.optString("workspaceRoot")?.takeIf { it.isNotBlank() }
+            if (openedRoot != null) {
+              lastSshWorkspace = openedRoot
+            }
+          }
+          result
+        }
+      }
     }
   }
 
   private fun listWorkspacesForActiveMode(): Any? {
     val http = httpBackend
+    if (connectionConfig.mode == "ssh" && http == null) {
+      return RpcResults.ioError("ssh", "SSH connection is disconnected. Reconnect to continue.")
+    }
     if (connectionConfig.mode != "local-saf" && http != null) {
       return http.invokeRpc("workspaces.list", JSONObject())
     }
@@ -752,6 +851,11 @@ class WebBridge(
   }
 
   private fun connectTermuxInternal(autoStart: Boolean): JSONObject {
+    synchronized(sshStateLock) {
+      sshDisconnectIntentional = true
+      sshDisconnectReason = "intentional"
+      lastSshWorkspace = null
+    }
     connectionConfig = connectionConfig.copy(mode = "termux")
     storage.saveConnectionConfig(connectionConfig)
     connectionStatus = "connecting"
@@ -802,6 +906,11 @@ class WebBridge(
       return RpcResults.validationError("Bearer token is required")
     }
 
+    synchronized(sshStateLock) {
+      sshDisconnectIntentional = true
+      sshDisconnectReason = "intentional"
+      lastSshWorkspace = null
+    }
     connectionConfig = connectionConfig.copy(
       mode = "remote",
       remoteUrl = normalized,
@@ -841,6 +950,99 @@ class WebBridge(
       connectionDetail = errMsg
       emitConnectionState()
       RpcResults.ioError(normalized, errMsg)
+    }
+  }
+
+  private fun resolveReconnectParams(): SshConnectParams? {
+    val saved = lastSshConnectParams
+    if (saved != null && saved.host.isNotBlank()) {
+      return saved.copy(
+        passphrase = null,
+        password = null,
+        trustFingerprint = null,
+        workspace = lastSshWorkspace ?: saved.workspace,
+      )
+    }
+    val profileId = lastSshProfileId?.takeIf { it.isNotBlank() }
+      ?: connectionConfig.sshProfileId.takeIf { it.isNotBlank() }
+      ?: return null
+    val profile = sshKeyStore.findProfile(profileId) ?: return null
+    return SshConnectParams(
+      host = profile.host,
+      port = profile.port,
+      username = profile.username,
+      keyId = profile.keyId,
+      proxyJump = profile.proxyJump,
+      passphrase = null,
+      password = null,
+      workspace = lastSshWorkspace ?: profile.workspace,
+      remotePlatform = profile.remotePlatform,
+      trustFingerprint = null,
+    )
+  }
+
+  private fun computeSshReconnectMetadata(): SshReconnectMetadata {
+    val params = resolveReconnectParams() ?: return SshReconnectMetadata(available = false)
+    val keyId = params.keyId?.trim()?.takeIf { it.isNotEmpty() }
+    val keyMeta = keyId?.let { sshKeyStore.findKey(it) }
+    val isUnlocked = keyId != null && sshKeyAgent.isUnlocked(keyId)
+    val hasStandard = keyId != null && sshKeyStore.hasStandardKeyBlob(keyId)
+    val hasBio = keyId != null && sshKeyStore.hasBiometricKeyBlob(keyId)
+    return SshReconnectPolicy.resolve(
+      hasTarget = params.host.isNotBlank(),
+      keyId = keyId,
+      keyMeta = keyMeta,
+      isKeyUnlocked = isUnlocked,
+      anyUnlockedAgentKeys = sshKeyAgent.unlockedKeyIds().isNotEmpty(),
+      hasStandardBlob = hasStandard,
+      hasBiometricBlob = hasBio,
+      biometricAvailable = sshKeyStore.isBiometricAvailable(),
+    )
+  }
+
+  private suspend fun reconnectSshInternal(req: JSONObject): JSONObject {
+    if (!reconnectInFlight.compareAndSet(false, true)) {
+      return RpcResults.ok(
+        JSONObject().apply {
+          put("state", buildConnectionStateJson())
+          put("connected", false)
+          put("errorMessage", "SSH reconnect already in progress.")
+        },
+      )
+    }
+    try {
+      val base = resolveReconnectParams()
+      if (base == null) {
+        return RpcResults.ok(
+          JSONObject().apply {
+            put("state", buildConnectionStateJson())
+            put("connected", false)
+            put("errorMessage", "No saved SSH session available to reconnect.")
+          },
+        )
+      }
+      val profileId = lastSshProfileId?.takeIf { it.isNotBlank() }
+        ?: connectionConfig.sshProfileId.takeIf { it.isNotBlank() }
+      val mergedReq = JSONObject().apply {
+        put("host", base.host)
+        put("port", base.port)
+        put("username", base.username)
+        base.keyId?.let { put("keyId", it) }
+        base.proxyJump?.let { put("proxyJump", it) }
+        put("remotePlatform", base.remotePlatform)
+        profileId?.let { put("profileId", it) }
+        (lastSshWorkspace ?: base.workspace)?.let { put("workspace", it) }
+        put("saveProfile", false)
+        val passphrase = req.optString("passphrase", "")
+        if (passphrase.isNotEmpty()) put("passphrase", passphrase)
+        val password = req.optString("password", "")
+        if (password.isNotEmpty()) put("password", password)
+        val trustFingerprint = req.optString("trustFingerprint", "").trim()
+        if (trustFingerprint.isNotEmpty()) put("trustFingerprint", trustFingerprint)
+      }
+      return connectSshInternal(mergedReq)
+    } finally {
+      reconnectInFlight.set(false)
     }
   }
 
@@ -918,8 +1120,27 @@ class WebBridge(
       }
     }
 
-    httpBackend?.close()
-    httpBackend = null
+    val previousBackend = synchronized(sshStateLock) {
+      val prev = httpBackend
+      if (prev != null) {
+        lastSshWorkspace = prev.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: lastSshWorkspace
+        httpBackend = null
+      }
+      sshDisconnectIntentional = false
+      if (rawHost.isNotEmpty()) {
+        lastSshConnectParams = connectParams.copy(
+          passphrase = null,
+          password = null,
+          trustFingerprint = null,
+          workspace = rawWorkspace,
+        )
+      }
+      if (profileId != null) {
+        lastSshProfileId = profileId
+      }
+      prev
+    }
+    previousBackend?.close()
     connectionConfig = connectionConfig.copy(
       mode = "ssh",
       sshProfileId = profileId ?: "",
@@ -930,14 +1151,36 @@ class WebBridge(
     connectionDetail = "Connecting via SSH to $displayTarget…"
     emitConnectionState()
 
+    val attachedBackendRef = AtomicReference<HttpHostBackend?>(null)
+    val lostBeforeAttach = AtomicBoolean(false)
+    val lostReasonBeforeAttach = AtomicReference<String?>(null)
     val outcome = sshTunnelController.openSshHostBackend(
       params = connectParams,
       onExternalEvent = { ev -> emitEvent("external-file", ev) },
       onConnectionLost = { reason ->
-        httpBackend = null
-        connectionStatus = "error"
-        connectionDetail = reason
-        emitConnectionState()
+        val attached = attachedBackendRef.get()
+        if (attached == null) {
+          lostReasonBeforeAttach.set(reason)
+          lostBeforeAttach.set(true)
+          return@openSshHostBackend
+        }
+        var shouldClose = false
+        synchronized(sshStateLock) {
+          if (httpBackend !== attached || sshDisconnectIntentional) {
+            return@openSshHostBackend
+          }
+          lastSshWorkspace = attached.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: lastSshWorkspace
+          httpBackend = null
+          connectionStatus = "disconnected"
+          sshDisconnectReason = "connection-lost"
+          connectionDetail = reason.ifBlank { "SSH connection lost. Reconnect to continue editing." }
+          sshReconnectTrigger.incrementAndGet()
+          shouldClose = true
+        }
+        if (shouldClose) {
+          attached.close()
+          emitConnectionState()
+        }
       },
     )
 
@@ -952,8 +1195,39 @@ class WebBridge(
     }
 
     if (outcome.backend != null) {
+      val backend = outcome.backend
+      val droppedDuringAttach = synchronized(sshStateLock) {
+        if (lostBeforeAttach.get() && !sshDisconnectIntentional) {
+          connectionStatus = "disconnected"
+          sshDisconnectReason = "connection-lost"
+          connectionDetail = lostReasonBeforeAttach.get()?.takeIf { it.isNotBlank() }
+            ?: "SSH connection lost. Reconnect to continue editing."
+          sshReconnectTrigger.incrementAndGet()
+          true
+        } else {
+          false
+        }
+      }
+      if (droppedDuringAttach) {
+        backend.close()
+        val state = buildConnectionStateJson()
+        emitConnectionState()
+        return RpcResults.ok(
+          JSONObject().apply {
+            put("state", state)
+            put("connected", false)
+            put("errorMessage", connectionDetail ?: "SSH connection lost.")
+          },
+        )
+      }
+
       var savedProfileId = profileId
       if (shouldSaveProfile || existingProfile != null) {
+        val profileWorkspace = if (!shouldSaveProfile && existingProfile != null) {
+          existingProfile.workspace
+        } else {
+          rawWorkspace
+        }
         val saved = sshKeyStore.saveProfile(
           SshHostProfileRecord(
             id = existingProfile?.id ?: profileId ?: "",
@@ -964,7 +1238,7 @@ class WebBridge(
             keyId = rawKeyId,
             identityFileHint = existingProfile?.identityFileHint,
             proxyJump = rawProxyJump,
-            workspace = rawWorkspace,
+            workspace = profileWorkspace,
             remotePlatform = rawPlatform,
             lastConnectedAt = System.currentTimeMillis(),
           ),
@@ -972,7 +1246,48 @@ class WebBridge(
         savedProfileId = saved.id
       }
 
-      httpBackend = outcome.backend
+      val droppedAfterProfileSave = synchronized(sshStateLock) {
+        if (lostBeforeAttach.get() && !sshDisconnectIntentional) {
+          connectionStatus = "disconnected"
+          sshDisconnectReason = "connection-lost"
+          connectionDetail = lostReasonBeforeAttach.get()?.takeIf { it.isNotBlank() }
+            ?: "SSH connection lost. Reconnect to continue editing."
+          sshReconnectTrigger.incrementAndGet()
+          true
+        } else {
+          attachedBackendRef.set(backend)
+          httpBackend = backend
+          sshDisconnectIntentional = false
+          sshDisconnectReason = null
+          lastSshProfileId = savedProfileId
+          lastSshWorkspace = backend.getWorkspaceRoot()?.takeIf { it.isNotBlank() } ?: rawWorkspace
+          lastSshConnectParams = SshConnectParams(
+            host = outcome.effectiveHost.ifEmpty { rawHost },
+            port = outcome.effectivePort,
+            username = outcome.effectiveUsername.ifEmpty { rawUser },
+            keyId = rawKeyId,
+            proxyJump = rawProxyJump,
+            passphrase = null,
+            password = null,
+            workspace = lastSshWorkspace,
+            remotePlatform = rawPlatform,
+            trustFingerprint = null,
+          )
+          false
+        }
+      }
+      if (droppedAfterProfileSave) {
+        backend.close()
+        val state = buildConnectionStateJson()
+        emitConnectionState()
+        return RpcResults.ok(
+          JSONObject().apply {
+            put("state", state)
+            put("connected", false)
+            put("errorMessage", connectionDetail ?: "SSH connection lost.")
+          },
+        )
+      }
       connectionConfig = connectionConfig.copy(
         mode = "ssh",
         sshProfileId = savedProfileId ?: "",
@@ -1028,8 +1343,28 @@ class WebBridge(
       else -> null
     }
     if (url != null) put("serverUrl", url)
-    if (connectionConfig.mode == "ssh" && connectionConfig.sshTarget.isNotBlank()) {
-      put("sshTarget", connectionConfig.sshTarget)
+    if (connectionConfig.mode == "ssh") {
+      if (connectionConfig.sshTarget.isNotBlank()) {
+        put("sshTarget", connectionConfig.sshTarget)
+      }
+      val profileId = lastSshProfileId?.takeIf { it.isNotBlank() }
+        ?: connectionConfig.sshProfileId.takeIf { it.isNotBlank() }
+      if (profileId != null) {
+        put("sshProfileId", profileId)
+      }
+      val meta = computeSshReconnectMetadata()
+      put("sshReconnectAvailable", meta.available)
+      sshDisconnectReason?.let { put("sshDisconnectReason", it) }
+      meta.keyId?.let { put("sshKeyId", it) }
+      meta.keyName?.let { put("sshKeyName", it) }
+      meta.authRequired?.let { put("sshAuthRequired", it) }
+      if (meta.passphraseFallback) {
+        put("sshPassphraseFallback", true)
+      }
+      val trigger = sshReconnectTrigger.get()
+      if (trigger > 0) {
+        put("sshReconnectTrigger", trigger)
+      }
     }
     connectionDetail?.let { put("detail", it) }
     put("termuxInstalled", termuxController.isTermuxInstalled())

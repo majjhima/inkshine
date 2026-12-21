@@ -15,8 +15,11 @@ import {
   type PendingCreateFileRequest,
   type Result,
   type ReviewComment,
+  type SshAuthRequired,
   type SshConnectRequest,
+  type SshDisconnectReason,
   type SshHostProfile,
+  type SshReconnectRequest,
   err,
   ok,
 } from "@inkshine/contracts";
@@ -145,6 +148,11 @@ interface ManagedWindow {
   sshTarget?: string;
   remoteUrl?: string;
   sshProfileId?: string;
+  lastSshConnectRequest?: SshConnectRequest;
+  lastSshUsedPassword?: boolean;
+  sshDisconnectReason?: SshDisconnectReason;
+  sshReconnectTrigger: number;
+  sshReconnectInFlight: boolean;
   // Set by the close handshake: the renderer has saved its tabs and session
   onFlushed?: () => void;
 }
@@ -201,14 +209,89 @@ async function loadKnownWorkspaceRootsCache(): Promise<void> {
   knownWorkspaceRootsCache = merged;
 }
 
+function sanitizeSshRequest(req: SshConnectRequest): SshConnectRequest {
+  return {
+    ...(req.profileId ? { profileId: req.profileId } : {}),
+    ...(req.name ? { name: req.name } : {}),
+    host: req.host,
+    ...(req.port !== undefined ? { port: req.port } : {}),
+    ...(req.username ? { username: req.username } : {}),
+    ...(req.keyId ? { keyId: req.keyId } : {}),
+    ...(req.proxyJump ? { proxyJump: req.proxyJump } : {}),
+    ...(req.workspace ? { workspace: req.workspace } : {}),
+    ...(req.remotePlatform ? { remotePlatform: req.remotePlatform } : {}),
+  };
+}
+
+function resolveDesktopReconnectRequest(managed: ManagedWindow): SshConnectRequest | null {
+  if (managed.lastSshConnectRequest?.host?.trim()) {
+    return sanitizeSshRequest(managed.lastSshConnectRequest);
+  }
+  const profileId = managed.sshProfileId?.trim();
+  if (!profileId) return null;
+  const profile = sshStore.findProfile(profileId);
+  if (!profile) return null;
+  return {
+    profileId: profile.id,
+    name: profile.name,
+    host: profile.host,
+    port: profile.port,
+    username: profile.username,
+    ...(profile.keyId ? { keyId: profile.keyId } : {}),
+    ...(profile.proxyJump ? { proxyJump: profile.proxyJump } : {}),
+    ...(profile.workspace ? { workspace: profile.workspace } : {}),
+    remotePlatform: profile.remotePlatform,
+  };
+}
+
+function isDisconnectedRemote(managed?: ManagedWindow): boolean {
+  return Boolean(managed && managed.connectionMode !== "local" && !managed.remoteClient);
+}
+
+function disconnectedRemoteError(managed?: ManagedWindow): Result<never, AppError> {
+  const mode = managed?.connectionMode ?? "ssh";
+  return err({
+    _tag: "IoError",
+    path: mode,
+    cause: `${mode.toUpperCase()} connection is disconnected. Reconnect to continue.`,
+  });
+}
+
 function buildWindowConnectionState(managed?: ManagedWindow): HostConnectionState {
   const mode = managed?.connectionMode ?? "local";
+  if (mode !== "ssh" || !managed) {
+    return {
+      mode,
+      status: managed?.connectionStatus ?? "connected",
+      ...(mode === "remote" && managed?.remoteUrl ? { serverUrl: managed.remoteUrl } : {}),
+      ...(managed?.connectionDetail ? { detail: managed.connectionDetail } : {}),
+    };
+  }
+  const reconnectReq = resolveDesktopReconnectRequest(managed);
+  const keyId = reconnectReq?.keyId?.trim() || undefined;
+  const keyMeta = keyId ? sshStore.findKey(keyId) : null;
+  let authRequired: SshAuthRequired | undefined;
+  if (reconnectReq) {
+    if (keyId) {
+      authRequired = keyMeta?.encrypted ? "passphrase" : "none";
+    } else {
+      authRequired = managed.lastSshUsedPassword ? "password" : "none";
+    }
+  }
   return {
     mode,
-    status: managed?.connectionStatus ?? "connected",
-    ...(mode === "remote" && managed?.remoteUrl ? { serverUrl: managed.remoteUrl } : {}),
-    ...(managed?.connectionDetail ? { detail: managed.connectionDetail } : {}),
-    ...(mode === "ssh" && managed?.sshTarget ? { sshTarget: managed.sshTarget } : {}),
+    status: managed.connectionStatus,
+    ...(managed.connectionDetail ? { detail: managed.connectionDetail } : {}),
+    ...(managed.sshTarget ? { sshTarget: managed.sshTarget } : {}),
+    ...(managed.sshProfileId ? { sshProfileId: managed.sshProfileId } : {}),
+    sshReconnectAvailable: Boolean(reconnectReq),
+    ...(managed.sshDisconnectReason ? { sshDisconnectReason: managed.sshDisconnectReason } : {}),
+    ...(keyId ? { sshKeyId: keyId } : {}),
+    ...(keyMeta?.name ? { sshKeyName: keyMeta.name } : {}),
+    ...(authRequired ? { sshAuthRequired: authRequired } : {}),
+    ...(managed.sshReconnectTrigger > 0
+      ? { sshReconnectTrigger: managed.sshReconnectTrigger }
+      : {}),
   };
 }
 
@@ -445,6 +528,8 @@ function createEditorWindow(
     remoteClient: null,
     connectionMode: "local",
     connectionStatus: "connected",
+    sshReconnectTrigger: 0,
+    sshReconnectInFlight: false,
   };
 
   const webContentsId = bw.webContents.id;
@@ -640,6 +725,9 @@ function registerAssetProtocol(): void {
       if (managed.remoteClient) {
         return await managed.remoteClient.fetchAsset(docPath, relAsset);
       }
+      if (isDisconnectedRemote(managed)) {
+        return new Response("Remote host disconnected", { status: 503 });
+      }
 
       let resolvedDocPath = path.resolve(docPath);
       if (managed.workspaceRoot) {
@@ -745,7 +833,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("workspace:confirm-cli-create", async (ev, rawRequest) => {
     const managed = getManaged(ev.sender.id);
-    if (!managed || managed.remoteClient) {
+    if (!managed || managed.remoteClient || isDisconnectedRemote(managed)) {
       return err({ _tag: "ValidationError", message: "Window not available for local create" });
     }
     const req = (rawRequest ?? {}) as {
@@ -860,6 +948,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.getRoot");
     }
+    if (isDisconnectedRemote(managed)) return null;
     return managed?.workspaceRoot ?? null;
   });
 
@@ -868,6 +957,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.listTree", { rootPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return listWorkspaceTree(confined.value);
@@ -878,6 +968,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.listAllFiles", { rootPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return listAllWorkspaceFiles(confined.value);
@@ -888,6 +979,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.readFile", { filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
     }
@@ -899,6 +991,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.statFile", { filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
     }
@@ -914,6 +1007,7 @@ function registerIpcHandlers(): void {
         expectedHash,
       });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
     }
@@ -933,6 +1027,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.createFile", { filePath, initialContent });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(filePath), root: "(unknown window)" });
     }
@@ -948,6 +1043,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.renamePath", { oldPath, newPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(oldPath), root: "(unknown window)" });
     }
@@ -959,6 +1055,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.trashPath", { targetPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     if (!managed) {
       return err({ _tag: "PathEscapeError", path: String(targetPath), root: "(unknown window)" });
     }
@@ -971,6 +1068,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.search", { rootPath, query, options });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return searchInWorkspace(
@@ -985,6 +1083,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.listBacklinks", { rootPath, filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return linkIndex.backlinks(confined.value, String(filePath));
@@ -995,6 +1094,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspace.listSubdirectories", { dirPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     return err({
       _tag: "UnsupportedError",
       message: "Local folder browsing uses the native OS folder dialog.",
@@ -1062,6 +1162,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspaces.list", {});
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const res = await settingsStore.loadKnownWorkspaces();
     if (!res.ok) return res;
     return ok(
@@ -1074,6 +1175,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("workspaces.forget", { folderPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     return forgetWorkspaceAndCache(String(folderPath));
   });
 
@@ -1095,6 +1197,7 @@ function registerIpcHandlers(): void {
       }
       return opened;
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
 
     const root = canonicalizePath(String(folderPath));
     if (!(await isDirectory(root))) return err({ _tag: "NotFoundError", path: root });
@@ -1130,6 +1233,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("git.isRepo", { rootPath });
     }
+    if (isDisconnectedRemote(managed)) return false;
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return false;
     return gitDiffAdapter.isGitRepo(confined.value);
@@ -1140,6 +1244,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("git.workingTreeStats", { rootPath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return gitDiffAdapter.getWorkingTreeStats(confined.value);
@@ -1150,6 +1255,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("git.fileDiffPair", { rootPath, filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, rootPath);
     if (!confined.ok) return confined;
     return gitDiffAdapter.getFileDiffPair(confined.value, String(filePath));
@@ -1160,6 +1266,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("review.list", { projectRoot });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.listComments(confined.value);
@@ -1170,6 +1277,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("review.add", { projectRoot, input });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.addComment(
@@ -1196,6 +1304,7 @@ function registerIpcHandlers(): void {
         status,
       });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.setStatus(
@@ -1210,6 +1319,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("review.delete", { projectRoot, commentId });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.deleteComment(confined.value, String(commentId));
@@ -1220,6 +1330,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("review.exportPrompt", { projectRoot, filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.exportPrompt(
@@ -1233,6 +1344,7 @@ function registerIpcHandlers(): void {
     if (managed?.remoteClient) {
       return managed.remoteClient.invokeRpc("review.exportFile", { projectRoot, filePath });
     }
+    if (isDisconnectedRemote(managed)) return disconnectedRemoteError(managed);
     const confined = await confineLocalRoot(managed, projectRoot);
     if (!confined.ok) return confined;
     return reviewStore.exportReviewFile(
@@ -1264,6 +1376,10 @@ function registerIpcHandlers(): void {
     managed.connectionStatus = "connected";
     managed.connectionDetail = undefined;
     managed.sshTarget = undefined;
+    managed.sshProfileId = undefined;
+    managed.lastSshConnectRequest = undefined;
+    managed.lastSshUsedPassword = undefined;
+    managed.sshDisconnectReason = "intentional";
     managed.remoteUrl = undefined;
     if (wasRemote) {
       managed.workspaceRoot = null;
@@ -1295,6 +1411,10 @@ function registerIpcHandlers(): void {
     managed.connectionMode = "remote";
     managed.connectionStatus = "connecting";
     managed.connectionDetail = undefined;
+    managed.sshDisconnectReason = "intentional";
+    managed.lastSshConnectRequest = undefined;
+    managed.lastSshUsedPassword = undefined;
+    managed.sshProfileId = undefined;
     managed.remoteUrl = normalized;
     emitWindowConnectionState(managed);
 
@@ -1423,9 +1543,11 @@ function registerIpcHandlers(): void {
     return ok(undefined);
   });
 
-  ipcMain.handle("connection:connect-ssh", async (ev, rawRequest) => {
-    const managed = getManaged(ev.sender.id);
-    if (!managed) return err({ _tag: "ValidationError", message: "Window not found" });
+  async function connectWindowSsh(
+    managed: ManagedWindow,
+    rawRequest: unknown,
+    options?: { readonly isReconnect?: boolean },
+  ) {
     const req = (rawRequest ?? {}) as SshConnectRequest;
     const existingProfile = req.profileId ? sshStore.findProfile(req.profileId) : null;
     const mergedReq: SshConnectRequest = {
@@ -1440,12 +1562,22 @@ function registerIpcHandlers(): void {
     };
 
     const displayTarget = `${mergedReq.username ? `${mergedReq.username}@` : ""}${mergedReq.host}${mergedReq.port && mergedReq.port !== 22 && !mergedReq.host.includes(":") ? `:${mergedReq.port}` : ""}`;
-    managed.remoteClient?.close();
+    const prevClient = managed.remoteClient;
     managed.remoteClient = null;
+    prevClient?.close();
     managed.connectionMode = "ssh";
     managed.connectionStatus = "connecting";
     managed.connectionDetail = `Connecting via SSH to ${displayTarget}…`;
     managed.sshTarget = displayTarget;
+    if (mergedReq.host.trim()) {
+      managed.lastSshConnectRequest = sanitizeSshRequest(mergedReq);
+    }
+    if (mergedReq.profileId) {
+      managed.sshProfileId = mergedReq.profileId;
+    }
+    if (!options?.isReconnect) {
+      managed.sshDisconnectReason = undefined;
+    }
     emitWindowConnectionState(managed);
 
     let outcomeClientRef: HttpHostClient | null = null;
@@ -1462,10 +1594,13 @@ function registerIpcHandlers(): void {
       },
       onConnectionLost: (reason) => {
         if (!outcomeClientRef || managed.remoteClient !== outcomeClientRef) return;
-        managed.remoteClient?.close();
+        const lostClient = managed.remoteClient;
         managed.remoteClient = null;
-        managed.connectionStatus = "error";
-        managed.connectionDetail = reason;
+        lostClient.close();
+        managed.connectionStatus = "disconnected";
+        managed.sshDisconnectReason = "connection-lost";
+        managed.connectionDetail = reason || "SSH connection lost. Reconnect to continue editing.";
+        managed.sshReconnectTrigger += 1;
         emitWindowConnectionState(managed);
       },
     });
@@ -1478,6 +1613,10 @@ function registerIpcHandlers(): void {
     if (outcome.client) {
       let savedProfileId = mergedReq.profileId;
       if (mergedReq.saveProfile || existingProfile) {
+        const profileWorkspace =
+          options?.isReconnect || (mergedReq.saveProfile === false && existingProfile)
+            ? existingProfile?.workspace
+            : mergedReq.workspace;
         const saved = sshStore.saveProfile({
           ...(existingProfile?.id || mergedReq.profileId
             ? { id: existingProfile?.id ?? mergedReq.profileId }
@@ -1489,7 +1628,7 @@ function registerIpcHandlers(): void {
           keyId: mergedReq.keyId,
           identityFileHint: existingProfile?.identityFileHint,
           proxyJump: mergedReq.proxyJump,
-          workspace: mergedReq.workspace,
+          workspace: profileWorkspace,
           remotePlatform: mergedReq.remotePlatform ?? "auto",
           lastConnectedAt: Date.now(),
         });
@@ -1501,10 +1640,24 @@ function registerIpcHandlers(): void {
       }
       managed.watcher.close();
       managed.remoteClient = outcome.client;
-      managed.workspaceRoot = outcome.client.getWorkspaceRoot();
+      const connectedRoot =
+        outcome.client.getWorkspaceRoot() ??
+        mergedReq.workspace ??
+        (options?.isReconnect ? managed.workspaceRoot : null);
+      managed.workspaceRoot = connectedRoot;
       managed.windowKey = `ssh-${windowKeyFor(managed.workspaceRoot)}`;
       managed.sshTarget = resolvedTarget;
       managed.sshProfileId = savedProfileId;
+      managed.lastSshConnectRequest = sanitizeSshRequest({
+        ...mergedReq,
+        profileId: savedProfileId,
+        host: outcome.effectiveHost || mergedReq.host,
+        port: outcome.effectivePort || mergedReq.port,
+        username: outcome.effectiveUsername || mergedReq.username,
+        workspace: connectedRoot ?? mergedReq.workspace,
+      });
+      managed.lastSshUsedPassword = Boolean(mergedReq.password && !mergedReq.keyId);
+      managed.sshDisconnectReason = undefined;
       managed.connectionStatus = "connected";
       managed.connectionDetail = undefined;
       managed.browserWindow.setTitle(
@@ -1536,6 +1689,47 @@ function registerIpcHandlers(): void {
       ...(outcome.remoteHostDisabled ? { remoteHostDisabled: true } : {}),
       ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
     });
+  }
+
+  ipcMain.handle("connection:connect-ssh", async (ev, rawRequest) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return err({ _tag: "ValidationError", message: "Window not found" });
+    return connectWindowSsh(managed, rawRequest);
+  });
+
+  ipcMain.handle("connection:reconnect-ssh", async (ev, rawRequest) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return err({ _tag: "ValidationError", message: "Window not found" });
+    if (managed.sshReconnectInFlight) {
+      return ok({
+        state: buildWindowConnectionState(managed),
+        connected: false,
+        errorMessage: "SSH reconnect already in progress.",
+      });
+    }
+    const base = resolveDesktopReconnectRequest(managed);
+    if (!base) {
+      return ok({
+        state: buildWindowConnectionState(managed),
+        connected: false,
+        errorMessage: "No saved SSH session available to reconnect.",
+      });
+    }
+    managed.sshReconnectInFlight = true;
+    try {
+      const incoming = (rawRequest ?? {}) as SshReconnectRequest;
+      const merged: SshConnectRequest = {
+        ...base,
+        ...(managed.workspaceRoot ? { workspace: managed.workspaceRoot } : {}),
+        saveProfile: false,
+        ...(incoming.passphrase ? { passphrase: incoming.passphrase } : {}),
+        ...(incoming.password ? { password: incoming.password } : {}),
+        ...(incoming.trustFingerprint ? { trustFingerprint: incoming.trustFingerprint } : {}),
+      };
+      return await connectWindowSsh(managed, merged, { isReconnect: true });
+    } finally {
+      managed.sshReconnectInFlight = false;
+    }
   });
 
   ipcMain.handle("connection:disconnect-ssh", (ev) => {
@@ -1545,6 +1739,10 @@ function registerIpcHandlers(): void {
     managed.remoteClient = null;
     managed.connectionMode = "ssh";
     managed.connectionStatus = "disconnected";
+    managed.sshDisconnectReason = "intentional";
+    managed.lastSshConnectRequest = undefined;
+    managed.lastSshUsedPassword = undefined;
+    managed.sshProfileId = undefined;
     managed.connectionDetail = undefined;
     managed.workspaceRoot = null;
     managed.windowKey = windowKeyFor(null);

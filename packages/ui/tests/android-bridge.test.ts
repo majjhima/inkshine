@@ -285,4 +285,29 @@ describe("android-bridge", () => {
     });
     expect((await disablePromise)?.ok).toBe(true);
   });
+
+  it("dispatches connection.reconnectSsh with and without arguments", async () => {
+    const { bridge, calls, reply } = setupBridge();
+    const result = {
+      state: { mode: "ssh", status: "connected", sshTarget: "alice@dev" },
+      connected: true,
+    };
+
+    const emptyPromise = bridge.connection?.reconnectSsh?.();
+    expect(calls[0]?.method).toBe("connection.reconnectSsh");
+    expect(calls[0]?.params).toEqual({ request: {} });
+    reply(calls[0]?.requestId ?? "", true, { ok: true, value: result });
+    expect(await emptyPromise).toEqual({ ok: true, value: result });
+
+    const withCredsPromise = bridge.connection?.reconnectSsh?.({
+      passphrase: "secret",
+      trustFingerprint: "SHA256:xyz",
+    });
+    expect(calls[1]?.method).toBe("connection.reconnectSsh");
+    expect(calls[1]?.params).toEqual({
+      request: { passphrase: "secret", trustFingerprint: "SHA256:xyz" },
+    });
+    reply(calls[1]?.requestId ?? "", true, { ok: true, value: result });
+    expect(await withCredsPromise).toEqual({ ok: true, value: result });
+  });
 });
