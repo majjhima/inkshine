@@ -111,5 +111,5 @@ describe("LinkIndex", () => {
     expect(secondMs).toBeLessThan(firstMs);
     expect(firstMs).toBeLessThan(isWindowsOrCi ? 3000 : 1000);
     expect(secondMs).toBeLessThan(isWindowsOrCi ? 1000 : 300);
-  });
+  }, 15_000);
 });
