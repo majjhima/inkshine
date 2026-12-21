@@ -95,10 +95,12 @@ pnpm android:build          # syncs UI/host assets, runs Kotlin unit tests, outp
 pnpm android:build:release  # builds release APK (signed if ANDROID_KEYSTORE_* env vars are set)
 ```
 
+Both commands copy the versioned APK to `release/Inkshine-<version>-android-universal[-unsigned|-debug].apk` matching GitHub Release artifact names (`Inkshine-<version>-android-universal.apk` for signed release, `-unsigned.apk` for unsigned release, `-debug.apk` for debug), while keeping Gradle's raw output in `android/app/build/outputs/apk/` untouched.
+
 Install & launch the debug APK in Waydroid:
 
 ```bash
-waydroid app install android/app/build/outputs/apk/debug/app-debug.apk
+waydroid app install release/Inkshine-<version>-android-universal-debug.apk
 waydroid app launch dev.inkshine.app.debug
 ```
 

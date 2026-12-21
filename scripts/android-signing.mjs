@@ -16,6 +16,44 @@ function expandTilde(rawPath, homeDir) {
   return rawPath;
 }
 
+function hasAsciiControlChar(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the GitHub Release-format APK filename for local and release Android builds.
+ */
+export function resolveAndroidApkFileName({ version, isRelease, isSigned = false }) {
+  const rawVersion = typeof version === "string" ? version : "";
+  if (hasAsciiControlChar(rawVersion)) {
+    throw new Error("Invalid Android APK version: control characters are not allowed.");
+  }
+
+  const trimmed = rawVersion.trim();
+  const cleanVersion = trimmed.replace(/^[vV]/, "");
+  if (
+    !cleanVersion ||
+    cleanVersion.includes("/") ||
+    cleanVersion.includes("\\") ||
+    cleanVersion.includes("..")
+  ) {
+    throw new Error(`Invalid Android APK version: "${trimmed}"`);
+  }
+
+  if (!isRelease) {
+    return `Inkshine-${cleanVersion}-android-universal-debug.apk`;
+  }
+  return isSigned
+    ? `Inkshine-${cleanVersion}-android-universal.apk`
+    : `Inkshine-${cleanVersion}-android-universal-unsigned.apk`;
+}
+
 /**
  * Evaluates Android release signing configuration without ever returning or logging secret values.
  */

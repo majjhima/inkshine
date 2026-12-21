@@ -1,6 +1,9 @@
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveAndroidReleaseSigning } from "../scripts/android-signing.mjs";
+import {
+  resolveAndroidApkFileName,
+  resolveAndroidReleaseSigning,
+} from "../scripts/android-signing.mjs";
 
 const SENTINEL_STORE_PW = "SUPER_SECRET_STORE_PW_999";
 const SENTINEL_KEY_PW = "SUPER_SECRET_KEY_PW_888";
@@ -208,5 +211,88 @@ describe("resolveAndroidReleaseSigning", () => {
     expect(withProps.ok).toBe(true);
     expect(withProps.mode).toBe("unsigned");
     expect(withProps.statusLines.join("\n")).toContain("android/keystore.properties found");
+  });
+});
+
+describe("resolveAndroidApkFileName", () => {
+  it("formats signed release APKs using semver and dev versions", () => {
+    expect(resolveAndroidApkFileName({ version: "0.2.0", isRelease: true, isSigned: true })).toBe(
+      "Inkshine-0.2.0-android-universal.apk",
+    );
+    expect(
+      resolveAndroidApkFileName({
+        version: "0.2.0-dev.8.g159981e",
+        isRelease: true,
+        isSigned: true,
+      }),
+    ).toBe("Inkshine-0.2.0-dev.8.g159981e-android-universal.apk");
+  });
+
+  it("formats unsigned release APKs", () => {
+    expect(resolveAndroidApkFileName({ version: "0.2.0", isRelease: true, isSigned: false })).toBe(
+      "Inkshine-0.2.0-android-universal-unsigned.apk",
+    );
+    expect(
+      resolveAndroidApkFileName({
+        version: "0.2.0-dev.8.g159981e",
+        isRelease: true,
+        isSigned: false,
+      }),
+    ).toBe("Inkshine-0.2.0-dev.8.g159981e-android-universal-unsigned.apk");
+  });
+
+  it("formats debug APKs regardless of isSigned", () => {
+    expect(resolveAndroidApkFileName({ version: "0.2.0", isRelease: false, isSigned: false })).toBe(
+      "Inkshine-0.2.0-android-universal-debug.apk",
+    );
+    expect(resolveAndroidApkFileName({ version: "0.2.0", isRelease: false, isSigned: true })).toBe(
+      "Inkshine-0.2.0-android-universal-debug.apk",
+    );
+    expect(
+      resolveAndroidApkFileName({
+        version: "0.2.0-dev.8.g159981e",
+        isRelease: false,
+        isSigned: false,
+      }),
+    ).toBe("Inkshine-0.2.0-dev.8.g159981e-android-universal-debug.apk");
+  });
+
+  it("trims whitespace and strips a single leading v or V", () => {
+    expect(resolveAndroidApkFileName({ version: "v0.2.0", isRelease: true, isSigned: true })).toBe(
+      "Inkshine-0.2.0-android-universal.apk",
+    );
+    expect(resolveAndroidApkFileName({ version: "V0.2.0", isRelease: true, isSigned: true })).toBe(
+      "Inkshine-0.2.0-android-universal.apk",
+    );
+    expect(
+      resolveAndroidApkFileName({ version: "  v0.2.0  ", isRelease: true, isSigned: true }),
+    ).toBe("Inkshine-0.2.0-android-universal.apk");
+    expect(resolveAndroidApkFileName({ version: "vv0.2.0", isRelease: true, isSigned: true })).toBe(
+      "Inkshine-v0.2.0-android-universal.apk",
+    );
+  });
+
+  it("rejects empty versions, path separators, parent traversal, and control characters", () => {
+    const invalidVersions = [
+      "",
+      "   ",
+      "v",
+      "V",
+      "0.2.0/foo",
+      "0.2.0\\foo",
+      "..",
+      "../0.2.0",
+      "0.2..0",
+      "0.2.0\x00",
+      "0.2.0\n",
+      "0.2\r0",
+      "0.2.0\x1f",
+      "0.2.0\x7f",
+    ];
+    for (const version of invalidVersions) {
+      expect(() =>
+        resolveAndroidApkFileName({ version, isRelease: true, isSigned: true }),
+      ).toThrow();
+    }
   });
 });

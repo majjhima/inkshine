@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveAndroidReleaseSigning } from "./android-signing.mjs";
+import { resolveAndroidApkFileName, resolveAndroidReleaseSigning } from "./android-signing.mjs";
 import { resolveVersion } from "./resolve-version.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -180,11 +180,22 @@ if (!builtApk) {
   process.exit(1);
 }
 
-const sizeMb = (fs.statSync(builtApk).size / (1024 * 1024)).toFixed(2);
+const isSigned = isRelease && path.basename(builtApk) === "app-release.apk";
+const apkFileName = resolveAndroidApkFileName({
+  version: resolvedVersion.version,
+  isRelease,
+  isSigned,
+});
+const releaseDir = path.join(repoRoot, "release");
+fs.mkdirSync(releaseDir, { recursive: true });
+const versionedApk = path.join(releaseDir, apkFileName);
+fs.copyFileSync(builtApk, versionedApk);
+
+const sizeMb = (fs.statSync(versionedApk).size / (1024 * 1024)).toFixed(2);
 if (isRelease) {
-  const label = path.basename(builtApk) === "app-release.apk" ? "SIGNED" : "UNSIGNED";
-  console.log(`\nBuilt ${label} release APK: ${builtApk} (${sizeMb} MB)`);
+  const label = isSigned ? "SIGNED" : "UNSIGNED";
+  console.log(`\nBuilt ${label} release APK: ${versionedApk} (${sizeMb} MB)`);
 } else {
-  console.log(`\nBuilt debug APK: ${builtApk} (${sizeMb} MB)`);
-  console.log(`Waydroid install: waydroid app install ${path.relative(repoRoot, builtApk)}`);
+  console.log(`\nBuilt debug APK: ${versionedApk} (${sizeMb} MB)`);
+  console.log(`Waydroid install: waydroid app install ${path.relative(repoRoot, versionedApk)}`);
 }
