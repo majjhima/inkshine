@@ -22,7 +22,8 @@ Fast, lightweight standalone Markdown and code editor built for projects created
 Prebuilt binaries for `v0.1.0` are published on [GitHub Releases](https://github.com/majjhima/inkshine/releases).
 
 ### Linux
-- **AppImage / `.deb`:** Download `Inkshine-<version>-linux-x86_64.AppImage` (make executable with `chmod +x` and run) or install `Inkshine-<version>-linux-amd64.deb` (`sudo apt install ./Inkshine-*.deb`).
+- **AppImage:** Download `Inkshine-<version>-linux-x86_64.AppImage`, make it executable (`chmod +x`), and launch it. On launch, it automatically installs `~/.local/bin/inkshine`, `~/.local/bin/is`, icons, and a `.desktop` application shortcut (subsequent `is` / `inkshine` launches return to the shell immediately).
+- **Debian / Ubuntu (`.deb`):** Download `Inkshine-<version>-linux-amd64.deb` and install with `sudo apt install ./Inkshine-*.deb` (installs `/usr/bin/inkshine`, `/usr/bin/is`, and the desktop entry).
 - **Arch Linux / Omarchy:** Build with [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (uses your system `electron` package and provides `inkshine`, `is`, and `inkshine-host`), or install directly from a git checkout:
 
 ```bash
@@ -31,11 +32,11 @@ scripts/install-local.sh --uninstall
 ```
 
 ### macOS *(unsigned v0.1.0)*
-- Download `Inkshine-<version>-macos-arm64.dmg` (Apple Silicon) or `Inkshine-<version>-macos-x64.dmg` (Intel) and drag **Inkshine** to `/Applications`.
+- Download `Inkshine-<version>-macos-arm64.dmg` (Apple Silicon) or `Inkshine-<version>-macos-x64.dmg` (Intel) and drag **Inkshine** to `/Applications`. Launching the app automatically installs the `inkshine` and `is` CLI wrappers in `~/.local/bin`.
 - Because `v0.1.0` builds are unsigned, macOS Gatekeeper may show an "unidentified developer" prompt on first launch: right-click **Inkshine.app** → **Open** (or run `xattr -cr /Applications/Inkshine.app`).
 
 ### Windows *(unsigned v0.1.0)*
-- Download `Inkshine-<version>-windows-x64-nsis.exe` (installer) or `Inkshine-<version>-windows-x64-portable.exe`.
+- Download `Inkshine-<version>-windows-x64-nsis.exe` (installer — creates desktop/Start Menu shortcuts and adds `inkshine` and `is` to `PATH`) or `Inkshine-<version>-windows-x64-portable.exe`.
 - Because `v0.1.0` builds are unsigned, Windows SmartScreen may prompt on first run: click **More info** → **Run anyway**.
 
 ### Android

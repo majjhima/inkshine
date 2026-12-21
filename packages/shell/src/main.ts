@@ -40,6 +40,7 @@ import {
   watchOmarchyTheme,
   writeFileAtomic,
 } from "@inkshine/workspace-fs";
+import { syncDesktopIntegration } from "./desktop-integration.ts";
 import { DesktopSshController } from "./desktop-ssh-controller.ts";
 import { DesktopSshStore } from "./desktop-ssh-store.ts";
 import type { ElectronBrowserWindow, ElectronModule } from "./electron-types.ts";
@@ -1343,6 +1344,25 @@ if (hasSingleInstanceLock) {
     if (initialSettings.ok) {
       currentSettingsCache = initialSettings.value;
       syncDesktopRemoteHostShim(Boolean(initialSettings.value.remoteHostEnabled));
+    }
+
+    if (packagedBundle) {
+      try {
+        const runtimeInfo = buildRuntimeInfo();
+        syncDesktopIntegration({
+          isPackaged: true,
+          appVersion: runtimeInfo.appVersion,
+          runtimeInfo,
+          dirs,
+          assetsDir: path.resolve(__dirname, "..", "assets"),
+          execPath: process.execPath,
+          platform: process.platform,
+          homeDir: os.homedir(),
+          env: process.env,
+        });
+      } catch {
+        // Non-fatal if XDG bin/applications directory is read-only or unavailable.
+      }
     }
 
     const socketPath = getControlSocketPath();

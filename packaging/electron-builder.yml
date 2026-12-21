@@ -33,11 +33,18 @@ linux:
   category: Utility;TextEditor;Development;
   icon: ../packages/shell/assets/inkshine-1024.png
   artifactName: Inkshine-${version}-linux-${arch}.${ext}
+  extraResources:
+    - from: ../dist/desktop-cli/linux
+      to: bin
   desktop:
     entry:
       Name: Inkshine
       Comment: Fast, lightweight Markdown and code editor for AI-assisted projects
       StartupWMClass: inkshine
+
+deb:
+  afterInstall: ./linux/after-install.tpl
+  afterRemove: ./linux/after-remove.tpl
 
 mac:
   target:
@@ -53,6 +60,9 @@ mac:
   icon: ../packages/shell/assets/inkshine-1024.png
   identity: null
   artifactName: Inkshine-${version}-macos-${arch}.${ext}
+  extraResources:
+    - from: ../dist/desktop-cli/mac
+      to: bin
 
 win:
   target:
@@ -63,9 +73,13 @@ win:
       arch:
         - x64
   icon: ../packages/shell/assets/inkshine.ico
+  extraFiles:
+    - from: ../dist/desktop-cli/win
+      to: bin
 
 nsis:
   artifactName: Inkshine-${version}-windows-${arch}-nsis.${ext}
+  include: ./win/installer.nsh
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
