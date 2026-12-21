@@ -21,6 +21,9 @@ export type HostConnectionMode = v.InferOutput<typeof HostConnectionModeSchema>;
 export const SshRemotePlatformSchema = v.picklist(["auto", "posix", "windows"]);
 export type SshRemotePlatform = v.InferOutput<typeof SshRemotePlatformSchema>;
 
+export const SshKeyOriginSchema = v.picklist(["generated", "imported"]);
+export type SshKeyOrigin = v.InferOutput<typeof SshKeyOriginSchema>;
+
 export const SshKeyInfoSchema = v.object({
   id: v.pipe(v.string(), v.minLength(1)),
   name: v.pipe(v.string(), v.minLength(1)),
@@ -33,6 +36,7 @@ export const SshKeyInfoSchema = v.object({
   biometricEnabled: v.optional(v.boolean()),
   publicKey: v.optional(v.string()),
   authorizedKeysEntry: v.optional(v.string()),
+  origin: v.optional(SshKeyOriginSchema),
 });
 export type SshKeyInfo = v.InferOutput<typeof SshKeyInfoSchema>;
 

@@ -156,7 +156,13 @@ Host prod-notes
     expect(profiles).toHaveLength(1);
     expect(profiles[0]?.host).toBe("192.168.10.50");
     expect(profiles[0]?.keyId).toBeTruthy();
-    expect(store.listKeys()).toHaveLength(1);
+    const keys = store.listKeys();
+    expect(keys).toHaveLength(1);
+    const firstKey = keys[0];
+    expect(firstKey?.origin).toBe("imported");
+    if (firstKey) {
+      expect(store.findKey(firstKey.id)?.origin).toBe("imported");
+    }
 
     const { parsedPub: parsedHostA } = generateValidEd25519Pair();
     const blobA = parsedHostA.getPublicSSH();
@@ -339,6 +345,7 @@ Host prod-notes
         fakeHome,
       );
       const importedKey = store.importKeyFromPath(clientPrivPath);
+      expect(importedKey.origin).toBe("imported");
       const controller = new DesktopSshController(
         store,
         { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
@@ -739,6 +746,7 @@ Host prod-notes
         fakeHome,
       );
       const importedKey = store.importKeyFromPath(clientPrivPath);
+      expect(importedKey.origin).toBe("imported");
       const controller = new DesktopSshController(
         store,
         { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },

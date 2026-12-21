@@ -82,6 +82,7 @@
   let copiedPublicKey = $state(false);
   let showAuthorizedKeys = $state(false);
   let copiedAuthorizedKeys = $state(false);
+  let confirmingDeleteKeyId = $state<string | null>(null);
 
   let browsePath = $state("");
   let browseParent = $state<string | null>(null);
@@ -100,6 +101,9 @@
   const sshSupported = $derived(Boolean(connection.connectSsh));
   const sshAgentSupported = $derived(Boolean(connection.getSshAgentStatus));
   const selectedSshKey = $derived(sshKeys.find((k) => k.id === sshKeyId) ?? null);
+  const affectedSshProfiles = $derived(
+    selectedSshKey ? sshProfiles.filter((p) => p.keyId === selectedSshKey.id) : [],
+  );
   const unlockedKeyCount = $derived(sshAgentStatus?.unlockedKeyIds.length ?? 0);
   const selectedSshKeyUnlocked = $derived(
     Boolean(selectedSshKey?.unlocked) ||
@@ -180,6 +184,7 @@
     }
     await refreshSshLists();
     sshKeyId = res.value.id;
+    confirmingDeleteKeyId = null;
     sshPassphrase = "";
     genKeyPassphrase = "";
     genKeyName = "inkshine-android";
@@ -321,6 +326,7 @@
     sshPort = profile.port;
     sshUsername = profile.username;
     sshKeyId = profile.keyId ?? "";
+    confirmingDeleteKeyId = null;
     copiedAuthorizedKeys = false;
     if (!sshKeyId) {
       showAuthorizedKeys = false;
@@ -358,12 +364,14 @@
     const isOpen = open;
     if (!isOpen) {
       wasOpen = false;
+      confirmingDeleteKeyId = null;
       return;
     }
     if (wasOpen) return;
     wasOpen = true;
     untrack(() => {
       feedback = null;
+      confirmingDeleteKeyId = null;
       copiedSetup = false;
       copiedExternalSsh = false;
       copiedPublicKey = false;
@@ -402,6 +410,15 @@
         void loadDirectories(currentRoot ?? undefined);
       }
     });
+  });
+
+  $effect(() => {
+    if (
+      confirmingDeleteKeyId &&
+      (confirmingDeleteKeyId !== sshKeyId || !sshKeys.some((k) => k.id === confirmingDeleteKeyId))
+    ) {
+      confirmingDeleteKeyId = null;
+    }
   });
 
   async function switchToLocalSaf() {
@@ -483,6 +500,7 @@
     if (res.value) {
       await refreshSshLists();
       sshKeyId = res.value.id;
+      confirmingDeleteKeyId = null;
       sshPassphrase = "";
       copiedAuthorizedKeys = false;
       showAuthorizedKeys = false;
@@ -501,6 +519,7 @@
       feedback = extractErrorText(res.error);
       return;
     }
+    confirmingDeleteKeyId = null;
     sshKeyId = "";
     sshPassphrase = "";
     sshPassphraseNeeded = false;
@@ -740,6 +759,11 @@
       onkeydown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();
+          if (confirmingDeleteKeyId) {
+            e.stopPropagation();
+            confirmingDeleteKeyId = null;
+            return;
+          }
           onClose();
         }
       }}
@@ -953,6 +977,7 @@
                   aria-label="SSH private key"
                   class="key-select"
                   onchange={() => {
+                    confirmingDeleteKeyId = null;
                     sshPassphrase = "";
                     sshPassphraseNeeded = false;
                     copiedPublicKey = false;
@@ -981,13 +1006,86 @@
                     class="btn"
                     title="Delete selected SSH key"
                     aria-label="Delete selected SSH key"
+                    aria-expanded={confirmingDeleteKeyId === sshKeyId}
                     disabled={busy}
-                    onclick={() => void deleteSelectedSshKey()}
+                    onclick={() => {
+                      confirmingDeleteKeyId = sshKeyId;
+                    }}
                   >
                     ×
                   </button>
                 {/if}
               </div>
+
+              {#if confirmingDeleteKeyId && selectedSshKey && selectedSshKey.id === confirmingDeleteKeyId}
+                {@const isGenerated = selectedSshKey.origin === "generated"}
+                {@const isImported = selectedSshKey.origin === "imported"}
+                {@const isPermanentDestruction = isGenerated || (!isImported && !isDesktop)}
+                <div
+                  class="agent-panel danger-panel"
+                  role="alertdialog"
+                  aria-label="Confirm SSH key removal"
+                >
+                  <div class="agent-title danger-title">
+                    {isPermanentDestruction ? "Delete SSH Key Permanently?" : "Remove SSH Key?"}
+                  </div>
+                  <div class="danger-meta">
+                    <strong>{selectedSshKey.name}</strong>
+                    <code>({selectedSshKey.keyType})</code>
+                    {#if selectedSshKey.fingerprint}
+                      <div class="danger-fingerprint">
+                        Fingerprint: <code>{selectedSshKey.fingerprint}</code>
+                      </div>
+                    {/if}
+                  </div>
+                  {#if affectedSshProfiles.length > 0}
+                    <div class="danger-profiles">
+                      Used by {affectedSshProfiles.length} saved
+                      {affectedSshProfiles.length === 1 ? "profile" : "profiles"}
+                      ({affectedSshProfiles.map((p) => p.name).join(", ")}) —
+                      {affectedSshProfiles.length === 1 ? "it" : "they"} will be unlinked from this
+                      key.
+                    </div>
+                  {/if}
+                  <div class="agent-note">
+                    {#if isGenerated}
+                      This key was generated inside Inkshine and its private key is stored nowhere
+                      else. Deleting it permanently destroys the private key — it cannot be
+                      recovered or re-imported, and you will need to generate a new key and update
+                      <code>~/.ssh/authorized_keys</code> on your remote host(s).
+                    {:else if isImported && !isDesktop}
+                      This removes Inkshine's encrypted copy and unlinks any saved profiles using
+                      it. Your original external key file is untouched and can be re-imported later.
+                    {:else if isImported && isDesktop}
+                      This removes the key reference from Inkshine and unlinks any saved profiles
+                      using it. Your original key file on disk is untouched and can be re-imported
+                      later.
+                    {:else}
+                      Inkshine's stored copy of this key will be permanently removed. Keys generated
+                      inside Inkshine cannot be recovered or re-imported (external imported key
+                      files remain untouched on disk).
+                    {/if}
+                  </div>
+                  <div class="card-actions">
+                    <button
+                      type="button"
+                      class="btn mini danger"
+                      disabled={busy}
+                      onclick={() => void deleteSelectedSshKey()}
+                    >
+                      {isPermanentDestruction ? "Delete Key Permanently" : "Remove Key"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => (confirmingDeleteKeyId = null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              {/if}
 
               {#if connection.importSshKey || connection.generateSshKey || selectedSshKey?.authorizedKeysEntry || selectedSshKey?.publicKey}
                 <div class="card-actions">
@@ -1848,6 +1946,12 @@
     background: color-mix(in srgb, var(--ink-accent) 20%, transparent);
     font-weight: 600;
   }
+  .btn.danger {
+    border-color: var(--ink-red);
+    background: color-mix(in srgb, var(--ink-red) 20%, transparent);
+    color: var(--ink-fg);
+    font-weight: 600;
+  }
   .btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
@@ -2077,6 +2181,31 @@
     border-radius: 7px;
     border: 1px solid var(--ink-border);
     background: var(--ink-surface);
+  }
+  .agent-panel.danger-panel {
+    border-color: var(--ink-red);
+    background: color-mix(in srgb, var(--ink-red) 10%, var(--ink-bg));
+  }
+  .danger-title {
+    color: var(--ink-red);
+  }
+  .danger-meta,
+  .danger-profiles {
+    font-size: 11.5px;
+    color: var(--ink-fg);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .danger-fingerprint {
+    font-size: 11px;
+    color: var(--ink-muted-fg);
+    margin-top: 2px;
+    overflow-wrap: anywhere;
+  }
+  .danger-meta code,
+  .danger-fingerprint code {
+    font-family: ui-monospace, monospace;
+    color: var(--ink-fg);
   }
   .agent-head {
     display: flex;

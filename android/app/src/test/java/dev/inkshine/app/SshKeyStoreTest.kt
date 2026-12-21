@@ -76,6 +76,9 @@ class SshKeyStoreTest {
 
     val edMeta = store.importPrivateKey("id_ed25519", edBytes)
     assertEquals("ed25519", edMeta.keyType)
+    assertEquals("imported", edMeta.origin)
+    assertEquals("imported", edMeta.toJson().optString("origin"))
+    assertEquals("imported", store.findKey(edMeta.id)?.origin)
     assertFalse(edMeta.encrypted)
     assertFalse(edMeta.biometricEnabled)
     assertTrue(edMeta.fingerprint?.startsWith("SHA256:") == true)
@@ -107,6 +110,7 @@ class SshKeyStoreTest {
 
     val rsaMeta = store.importPrivateKey("id_rsa_work", rsaBytes)
     assertEquals("rsa", rsaMeta.keyType)
+    assertEquals("imported", rsaMeta.origin)
     assertTrue(rsaMeta.encrypted)
 
     // Import ~/.ssh/config auto-matches IdentityFile basename to imported key id
@@ -189,6 +193,9 @@ class SshKeyStoreTest {
     // 1. Biometric-only: ONLY .bio written, NO .enc!
     val bioOnly = store.generateEd25519Key("bio-only", passphraseBytes = null, enableBiometric = true)
     assertEquals("ed25519", bioOnly.keyType)
+    assertEquals("generated", bioOnly.origin)
+    assertEquals("generated", bioOnly.toJson().optString("origin"))
+    assertEquals("generated", store.findKey(bioOnly.id)?.origin)
     assertTrue(bioOnly.encrypted)
     assertTrue(bioOnly.biometricEnabled)
     assertTrue(bioOnly.fingerprint?.startsWith("SHA256:") == true)
@@ -220,6 +227,7 @@ class SshKeyStoreTest {
     // 2. Passphrase + biometric: BOTH .enc (passphrase-encrypted) and .bio (unlocked)
     val bothPass = "both-secret".toByteArray(Charsets.UTF_8)
     val both = store.generateEd25519Key("both-key", passphraseBytes = bothPass, enableBiometric = true)
+    assertEquals("generated", both.origin)
     assertTrue(both.encrypted)
     assertTrue(both.biometricEnabled)
     assertTrue(store.hasStandardKeyBlob(both.id))
@@ -248,6 +256,7 @@ class SshKeyStoreTest {
     // 3. Plain passphrase: ONLY .enc, encrypted=true, biometricEnabled=false
     val plainPass = "pass-only".toByteArray(Charsets.UTF_8)
     val passOnly = store.generateEd25519Key("pass-key", passphraseBytes = plainPass, enableBiometric = false)
+    assertEquals("generated", passOnly.origin)
     assertTrue(passOnly.encrypted)
     assertFalse(passOnly.biometricEnabled)
     assertTrue(store.hasStandardKeyBlob(passOnly.id))
@@ -268,6 +277,7 @@ class SshKeyStoreTest {
 
     // 4. Plain unencrypted: ONLY .enc, encrypted=false, biometricEnabled=false
     val plain = store.generateEd25519Key("plain-key", passphraseBytes = null, enableBiometric = false)
+    assertEquals("generated", plain.origin)
     assertFalse(plain.encrypted)
     assertFalse(plain.biometricEnabled)
     assertTrue(store.hasStandardKeyBlob(plain.id))
@@ -432,12 +442,14 @@ class SshKeyStoreTest {
     assertNotNull(pubKey)
 
     val genJson = generated.toJson()
+    assertEquals("generated", generated.origin)
+    assertEquals("generated", genJson.optString("origin"))
     val genEntry = genJson.optString("authorizedKeysEntry")
     assertTrue(genEntry.startsWith("restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\""))
     assertTrue(genEntry.endsWith("\" $pubKey"))
     assertEquals(SshRemoteCommandBuilder.buildAuthorizedKeysEntry(pubKey!!), genEntry)
 
-    // Legacy persisted JSON without authorizedKeysEntry derives it automatically on toJson()
+    // Legacy persisted JSON without authorizedKeysEntry or origin derives authorizedKeysEntry and keeps origin null
     val legacyJson = org.json.JSONObject().apply {
       put("id", "legacy-1")
       put("name", "legacy-key")
@@ -449,6 +461,18 @@ class SshKeyStoreTest {
     val legacyMeta = SshKeyMetadata.fromJson(legacyJson)
     assertNotNull(legacyMeta)
     assertEquals(genEntry, legacyMeta!!.toJson().optString("authorizedKeysEntry"))
+    assertNull(legacyMeta.origin)
+    assertFalse(legacyMeta.toJson().has("origin"))
+
+    // Explicit origin values round-trip through JSON deserialization
+    val importedRoundTrip = SshKeyMetadata.fromJson(
+      org.json.JSONObject(legacyJson.toString()).apply { put("origin", "imported") },
+    )
+    assertEquals("imported", importedRoundTrip?.origin)
+    val generatedRoundTrip = SshKeyMetadata.fromJson(
+      org.json.JSONObject(legacyJson.toString()).apply { put("origin", "generated") },
+    )
+    assertEquals("generated", generatedRoundTrip?.origin)
 
     // Metadata without publicKey omits authorizedKeysEntry
     val noPubMeta = SshKeyMetadata(

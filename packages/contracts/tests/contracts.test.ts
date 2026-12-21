@@ -93,6 +93,10 @@ describe("@inkshine/contracts", () => {
       createdAt: 1700000000000,
     };
     expect(v.safeParse(SshKeyInfoSchema, legacyKey).success).toBe(true);
+    const legacyParsed = v.safeParse(SshKeyInfoSchema, legacyKey);
+    if (legacyParsed.success) {
+      expect(legacyParsed.output.origin).toBeUndefined();
+    }
     const enrichedWithoutAuthKeys = v.safeParse(SshKeyInfoSchema, {
       ...legacyKey,
       fingerprint: "SHA256:abc",
@@ -104,7 +108,29 @@ describe("@inkshine/contracts", () => {
     expect(enrichedWithoutAuthKeys.success).toBe(true);
     if (enrichedWithoutAuthKeys.success) {
       expect(enrichedWithoutAuthKeys.output.authorizedKeysEntry).toBeUndefined();
+      expect(enrichedWithoutAuthKeys.output.origin).toBeUndefined();
     }
+
+    const generatedKey = v.safeParse(SshKeyInfoSchema, {
+      ...legacyKey,
+      origin: "generated",
+    });
+    expect(generatedKey.success).toBe(true);
+    if (generatedKey.success) {
+      expect(generatedKey.output.origin).toBe("generated");
+    }
+
+    const importedKey = v.safeParse(SshKeyInfoSchema, {
+      ...legacyKey,
+      origin: "imported",
+    });
+    expect(importedKey.success).toBe(true);
+    if (importedKey.success) {
+      expect(importedKey.output.origin).toBe("imported");
+    }
+
+    expect(v.safeParse(SshKeyInfoSchema, { ...legacyKey, origin: "external" }).success).toBe(false);
+    expect(v.safeParse(SshKeyInfoSchema, { ...legacyKey, origin: 123 }).success).toBe(false);
 
     const restrictedEntry =
       'restrict,port-forwarding,permitopen="127.0.0.1:*",command="sh -c \'...\'" ssh-ed25519 AAAA test';

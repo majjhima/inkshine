@@ -187,6 +187,7 @@ export class DesktopSshStore {
       encrypted: rec.encrypted,
       ...(rec.fingerprint ? { fingerprint: rec.fingerprint } : {}),
       createdAt: rec.createdAt,
+      origin: "imported",
     };
   }
 

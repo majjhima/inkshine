@@ -97,6 +97,7 @@ data class SshKeyMetadata(
   val createdAt: Long,
   val biometricEnabled: Boolean = false,
   val publicKey: String? = null,
+  val origin: String? = null,
 ) {
   fun authorizedKeysEntry(): String? =
     publicKey
@@ -113,6 +114,7 @@ data class SshKeyMetadata(
     put("createdAt", createdAt)
     put("biometricEnabled", biometricEnabled)
     if (!publicKey.isNullOrBlank()) put("publicKey", publicKey)
+    if (!origin.isNullOrBlank()) put("origin", origin)
     authorizedKeysEntry()?.let { put("authorizedKeysEntry", it) }
   }
 
@@ -130,6 +132,7 @@ data class SshKeyMetadata(
         createdAt = obj.optLong("createdAt", 0L),
         biometricEnabled = obj.optBoolean("biometricEnabled", false),
         publicKey = obj.optString("publicKey").takeIf { it.isNotBlank() },
+        origin = obj.optString("origin").takeIf { it.isNotBlank() },
       )
     }
   }
@@ -276,6 +279,7 @@ class SshKeyStore(
           fingerprint = fingerprint,
           createdAt = System.currentTimeMillis(),
           publicKey = publicKey,
+          origin = "imported",
         )
         val next = listOf(created) + loadKeysLocked()
         saveKeysLocked(next)
@@ -428,6 +432,7 @@ class SshKeyStore(
           createdAt = System.currentTimeMillis(),
           biometricEnabled = enableBiometric,
           publicKey = publicKey,
+          origin = "generated",
         )
         val next = listOf(created) + loadKeysLocked()
         saveKeysLocked(next)
