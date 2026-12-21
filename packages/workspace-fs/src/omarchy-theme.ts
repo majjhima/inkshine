@@ -93,10 +93,13 @@ export function candidateOmarchyThemePaths(homeDir = os.homedir()): readonly str
 export function loadActiveThemePalette(
   preference: ThemePreference,
   homeDir = os.homedir(),
+  systemIsDark = true,
 ): ThemePalette {
   if (preference === "dark") return BUILTIN_DARK_PALETTE;
   if (preference === "light") return BUILTIN_LIGHT_PALETTE;
-  if (preference === "system") return BUILTIN_DARK_PALETTE;
+  if (preference === "system") {
+    return systemIsDark ? BUILTIN_DARK_PALETTE : BUILTIN_LIGHT_PALETTE;
+  }
 
   for (const file of candidateOmarchyThemePaths(homeDir)) {
     try {

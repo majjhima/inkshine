@@ -100,6 +100,11 @@ const hostBridge: InkshineHostBridge = {
       ipcRenderer.on("window:open-about", handler);
       return () => ipcRenderer.removeListener("window:open-about", handler);
     },
+    onOpenSettingsRequest(listener) {
+      const handler = () => listener();
+      ipcRenderer.on("window:open-settings", handler);
+      return () => ipcRenderer.removeListener("window:open-settings", handler);
+    },
     onFlushRequest(flush) {
       const handler = () => {
         void flush().finally(() => ipcRenderer.send("window:flushed"));

@@ -79,4 +79,8 @@ export interface ElectronModule {
   shell?: {
     openExternal(url: string): Promise<void>;
   };
+  nativeTheme?: {
+    readonly shouldUseDarkColors: boolean;
+    on?(event: "updated", listener: () => void): void;
+  };
 }

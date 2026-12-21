@@ -121,6 +121,7 @@ export interface WindowControlAdapter {
   openExternalUrl?(url: string): Promise<void>;
   onOpenPathsRequest(listener: (paths: readonly string[]) => void): Unsubscribe;
   onOpenAboutRequest?(listener: () => void): Unsubscribe;
+  onOpenSettingsRequest?(listener: () => void): Unsubscribe;
   /** Main calls this before the window closes; it closes once the returned promise settles. */
   onFlushRequest(flush: () => Promise<void>): Unsubscribe;
   /** Optional mobile back button / gesture handler; return true if handled to prevent app exit. */

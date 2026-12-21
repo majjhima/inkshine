@@ -722,7 +722,11 @@ function registerIpcHandlers(): void {
       const loaded = await settingsStore.loadSettings();
       if (loaded.ok) currentSettingsCache = loaded.value;
     }
-    return loadActiveThemePalette(currentSettingsCache?.theme ?? "omarchy");
+    return loadActiveThemePalette(
+      currentSettingsCache?.theme ?? "omarchy",
+      os.homedir(),
+      electron.nativeTheme?.shouldUseDarkColors ?? true,
+    );
   });
 
   ipcMain.handle("window:minimize", (ev) => {
@@ -1300,6 +1304,21 @@ function configureApplicationMenu(): void {
             },
           },
           { type: "separator" },
+          {
+            label: "Settings…",
+            accelerator: "CmdOrCtrl+,",
+            click: () => {
+              const target = [...windowsByWebContents.values()].find(
+                (win) => !win.browserWindow.isDestroyed(),
+              );
+              if (target) {
+                target.browserWindow.show();
+                target.browserWindow.focus();
+                target.browserWindow.webContents.send("window:open-settings");
+              }
+            },
+          },
+          { type: "separator" },
           { role: "services" },
           { type: "separator" },
           { role: "hide" },
@@ -1375,6 +1394,20 @@ if (hasSingleInstanceLock) {
 
     stopThemeWatch = watchOmarchyTheme((palette) => {
       if ((currentSettingsCache?.theme ?? "omarchy") !== "omarchy") return;
+      for (const managed of windowsByWebContents.values()) {
+        if (!managed.browserWindow.isDestroyed()) {
+          managed.browserWindow.webContents.send("theme:palette-changed", palette);
+        }
+      }
+    });
+
+    electron.nativeTheme?.on?.("updated", () => {
+      if (currentSettingsCache?.theme !== "system") return;
+      const palette = loadActiveThemePalette(
+        "system",
+        os.homedir(),
+        electron.nativeTheme?.shouldUseDarkColors ?? true,
+      );
       for (const managed of windowsByWebContents.values()) {
         if (!managed.browserWindow.isDestroyed()) {
           managed.browserWindow.webContents.send("theme:palette-changed", palette);

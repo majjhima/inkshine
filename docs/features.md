@@ -46,7 +46,8 @@
 
 ## Themes, Saving & About
 
-- **Themes:** Automatically follows live [Omarchy](https://omarchy.org/) themes (`colors.toml`) on Linux, or switch to built-in **Dark** / **Light** via Command Palette.
+- **Options / Settings (`Ctrl+Shift+,`):** Click the gear button in the topbar, click the theme name in the statusbar, or run **`Ctrl+Shift+P` → Preferences: Options / Settings…** to configure appearance (theme picker, font size, sidebar visibility & width), editor defaults (Markdown mode, word wrap, Vim mode, backlinks), autosave & delay presets, and jump straight to **Host & Storage** or **About Inkshine**.
+- **Themes:** Visual theme picker in Options with live [Omarchy](https://omarchy.org/) desktop theme sync (`colors.toml`) on Linux, **System** (follows OS dark/light preference live), and built-in **Dark** / **Light** palettes. Also switchable via Command Palette.
 - **Autosave & Hot Exit:** Autosave is on by default (toggleable in the statusbar or Command Palette). Unsaved buffers, tab order, and cursor positions persist centrally in `~/.local/share/inkshine/hot-exit.json`.
 - **Trailing Newline on Save:** Non-empty files automatically end with a trailing newline before saving (preserving LF vs. CRLF line endings, and using the platform default line ending for single-line files). Opening files or switching modes still performs zero-byte mutation.
 - **About & Version Info:** Click the version (`v<version>`) in the statusbar or run **`Ctrl+Shift+P` → Help: About Inkshine** to view the installed version, platform, runtime versions, license, and project links, or copy version info to the clipboard.
@@ -61,6 +62,7 @@ All primary app shortcuts are designed to have **zero conflicts** with Vim, Code
 |---|---|
 | `Ctrl+S` | Save active file |
 | `Ctrl+Shift+P` | Command Palette |
+| `Ctrl+Shift+,` | Open Options / Settings *(macOS menu also provides `Cmd+,`)* |
 | `Ctrl+P` | Quick Open file *(yields to Vim inside editor)* |
 | `Ctrl+Shift+B` | Toggle Sidebar |
 | `Ctrl+Shift+E` | Show Files in Sidebar |

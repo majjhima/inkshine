@@ -51,6 +51,7 @@
   import BacklinksPanel from "./components/BacklinksPanel.svelte";
   import ReviewPanel from "./components/ReviewPanel.svelte";
   import SearchPanel from "./components/SearchPanel.svelte";
+  import SettingsDialog from "./components/SettingsDialog.svelte";
   import WorkspaceSelector from "./components/WorkspaceSelector.svelte";
   import { createAndroidHostBridgeIfPresent } from "./lib/android-bridge.ts";
   import { createBrowserDemoBridge } from "./lib/demo-bridge.ts";
@@ -143,6 +144,7 @@
     (typeof __INKSHINE_VERSION__ === "string" ? __INKSHINE_VERSION__ : "0.0.0-dev");
   const runtimeInfo = hostBridge.initialContext.runtimeInfo;
   let aboutDialogOpen = $state(false);
+  let settingsDialogOpen = $state(false);
   const defaultLineEnding: LineEnding =
     hostBridge.windowControls.platform === "win32" ? "\r\n" : "\n";
   let connectionState = $state<HostConnectionState>({
@@ -2061,9 +2063,17 @@
           },
         ]
       : []),
-    ...((hostBridge.windowControls.platform === "android"
-      ? (["system", "dark", "light"] as ThemePreference[])
-      : (["omarchy", "dark", "light"] as ThemePreference[])
+    {
+      id: "cmd-options",
+      label: "Preferences: Options / Settings…",
+      shortcut: "Ctrl+Shift+,",
+      run: () => {
+        settingsDialogOpen = true;
+      },
+    },
+    ...((hostBridge.windowControls.platform === "linux"
+      ? (["omarchy", "system", "dark", "light"] as ThemePreference[])
+      : (["system", "dark", "light"] as ThemePreference[])
     ).map((pref) => ({
       id: `cmd-theme-${pref}`,
       label: `Theme: Use ${pref[0]?.toUpperCase()}${pref.slice(1)}`,
@@ -2165,6 +2175,13 @@
       event.preventDefault();
       event.stopPropagation();
       startCreateFileIn(workspaceRoot);
+    } else if (
+      event.shiftKey &&
+      (event.key === "," || event.key === "<" || event.code === "Comma")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      settingsDialogOpen = !settingsDialogOpen;
     } else if (!event.shiftKey && !inVimEditor) {
       // Unshifted shortcuts that overlap Vim (<C-w>, <C-n>, <C-p>) yield to Vim inside the editor.
       if (key === "w") {
@@ -2189,6 +2206,7 @@
     let unsubTheme: (() => void) | undefined;
     let unsubOpen: (() => void) | undefined;
     let unsubAbout: (() => void) | undefined;
+    let unsubSettings: (() => void) | undefined;
     let unsubFlush: (() => void) | undefined;
     let unsubBack: (() => void) | undefined;
     let unsubConnection: (() => void) | undefined;
@@ -2217,6 +2235,10 @@
     unsubBack = hostBridge.windowControls.onBackRequest?.(() => {
       if (aboutDialogOpen) {
         aboutDialogOpen = false;
+        return true;
+      }
+      if (settingsDialogOpen) {
+        settingsDialogOpen = false;
         return true;
       }
       if (connectionDialogOpen) {
@@ -2424,6 +2446,10 @@
         aboutDialogOpen = true;
       });
 
+      unsubSettings = hostBridge.windowControls.onOpenSettingsRequest?.(() => {
+        settingsDialogOpen = true;
+      });
+
       // Open requested CLI files immediately so huge directories like $HOME never delay first paint.
       let lastOpenedInit: string | null = null;
       for (const initFile of hostBridge.initialContext.initialFiles) {
@@ -2453,6 +2479,7 @@
       unsubTheme?.();
       unsubOpen?.();
       unsubAbout?.();
+      unsubSettings?.();
       unsubFlush?.();
       unsubBack?.();
       unsubConnection?.();
@@ -2663,6 +2690,29 @@
         >
           ⌘
         </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Options"
+          title="Options (Ctrl+Shift+,)"
+          onclick={() => (settingsDialogOpen = true)}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       {:else}
         {#if activeTextTab?.managed.isMarkdown}
           <div class="mode-group" role="group" aria-label="Markdown view mode">
@@ -2725,6 +2775,29 @@
           }}
         >
           ⌘
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Options"
+          title="Options (Ctrl+Shift+,)"
+          onclick={() => (settingsDialogOpen = true)}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
         </button>
 
         {#if hostBridge.windowControls.showWindowControls}
@@ -3314,7 +3387,14 @@
           Autosave: {settings.autosave ? "On" : "Off"}
         </button>
         <span class="status-sep">·</span>
-        <span>{palette?.name ?? "Theme"}</span>
+        <button
+          type="button"
+          class="status-btn"
+          title="Options & Theme (Ctrl+Shift+,)"
+          onclick={() => (settingsDialogOpen = true)}
+        >
+          {palette?.name ?? "Theme"}
+        </button>
       {/if}
       {#if !isCompact ||
         Boolean(hostBridge.connection) ||
@@ -3371,6 +3451,20 @@
       onClose={() => (connectionDialogOpen = false)}
     />
   {/if}
+
+  <SettingsDialog
+    open={settingsDialogOpen}
+    {settings}
+    platform={hostBridge.windowControls.platform}
+    {appVersion}
+    activePaletteName={palette?.name}
+    {connectionState}
+    hasHostConnection={Boolean(hostBridge.connection)}
+    onUpdateSettings={updateSettings}
+    onOpenHostStorage={hostBridge.connection ? () => (connectionDialogOpen = true) : undefined}
+    onOpenAbout={() => (aboutDialogOpen = true)}
+    onClose={() => (settingsDialogOpen = false)}
+  />
 
   <AboutDialog
     open={aboutDialogOpen}
