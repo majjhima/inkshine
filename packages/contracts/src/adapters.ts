@@ -109,6 +109,13 @@ export interface ThemeAdapter {
   onPaletteChange(listener: (palette: ThemePalette) => void): Unsubscribe;
 }
 
+export interface PendingCreateFileRequest {
+  readonly filePath: string;
+  readonly workspaceRoot: string;
+  readonly isNewWorkspace: boolean;
+  readonly closeWindowOnCancel: boolean;
+}
+
 export interface WindowControlAdapter {
   readonly platform: "linux" | "darwin" | "win32" | "web" | "android";
   readonly showWindowControls?: boolean;
@@ -122,6 +129,20 @@ export interface WindowControlAdapter {
   onOpenPathsRequest(listener: (paths: readonly string[]) => void): Unsubscribe;
   onOpenAboutRequest?(listener: () => void): Unsubscribe;
   onOpenSettingsRequest?(listener: () => void): Unsubscribe;
+  onCreateFilePrompt?(
+    listener: (requests: readonly PendingCreateFileRequest[]) => void,
+  ): Unsubscribe;
+  confirmCreateCliFile?(request: {
+    readonly filePath: string;
+    readonly workspaceRoot: string;
+    readonly isNewWorkspace: boolean;
+  }): Promise<
+    Result<
+      { readonly filePath: string; readonly workspaceRoot: string; readonly windowKey: string },
+      AppError
+    >
+  >;
+  dismissPendingLaunch?(): Promise<void>;
   /** Main calls this before the window closes; it closes once the returned promise settles. */
   onFlushRequest(flush: () => Promise<void>): Unsubscribe;
   /** Optional mobile back button / gesture handler; return true if handled to prevent app exit. */
@@ -228,6 +249,7 @@ export interface InkshineHostBridge {
     readonly windowKey: string;
     readonly workspaceRoot: string | null;
     readonly initialFiles: readonly string[];
+    readonly pendingCreateFiles?: readonly PendingCreateFileRequest[];
     readonly appVersion?: string;
     readonly runtimeInfo?: AppRuntimeInfo;
   };

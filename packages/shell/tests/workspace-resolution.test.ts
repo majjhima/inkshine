@@ -3,6 +3,8 @@ import {
   findClosestWorkspaceRoot,
   isPathWithinWorkspace,
   planCliFileTargets,
+  planMissingCliFileTargets,
+  resolveMissingCliFileWorkspace,
 } from "../src/workspace-resolution.ts";
 
 describe("isPathWithinWorkspace", () => {
@@ -265,6 +267,226 @@ describe("planCliFileTargets", () => {
     expect(exists).toHaveBeenCalledWith("/matched/ws");
     expect([...plan.knownWorkspaceFiles.entries()]).toEqual([
       ["/matched/ws", files.map((f) => f.filePath)],
+    ]);
+  });
+});
+
+describe("resolveMissingCliFileWorkspace", () => {
+  it("attributes a missing file inside a known workspace to that workspace", () => {
+    expect(
+      resolveMissingCliFileWorkspace(
+        { filePath: "/repo/docs/new.md", rawFilePath: "/repo/docs/new.md" },
+        {
+          openWorkspaceRoots: [],
+          knownWorkspaceRoots: ["/repo"],
+          platform: "linux",
+          exists: () => true,
+        },
+      ),
+    ).toEqual({
+      filePath: "/repo/docs/new.md",
+      workspaceRoot: "/repo",
+      isNewWorkspace: false,
+      isOpenWorkspace: false,
+    });
+  });
+
+  it("uses parent directory as a new workspace when no workspace matches", () => {
+    expect(
+      resolveMissingCliFileWorkspace(
+        { filePath: "/tmp/scratch/draft.md", rawFilePath: "/tmp/scratch/draft.md" },
+        {
+          openWorkspaceRoots: ["/repo"],
+          knownWorkspaceRoots: ["/notes"],
+          platform: "linux",
+          exists: () => true,
+        },
+      ),
+    ).toEqual({
+      filePath: "/tmp/scratch/draft.md",
+      workspaceRoot: "/tmp/scratch",
+      isNewWorkspace: true,
+      isOpenWorkspace: false,
+    });
+  });
+
+  it("picks the closest existing nested workspace even when broader parent is open", () => {
+    expect(
+      resolveMissingCliFileWorkspace(
+        {
+          filePath: "/repo/packages/app/notes/todo.md",
+          rawFilePath: "/repo/packages/app/notes/todo.md",
+        },
+        {
+          openWorkspaceRoots: ["/repo"],
+          knownWorkspaceRoots: ["/repo/packages", "/repo/packages/app"],
+          platform: "linux",
+          exists: () => true,
+        },
+      ),
+    ).toEqual({
+      filePath: "/repo/packages/app/notes/todo.md",
+      workspaceRoot: "/repo/packages/app",
+      isNewWorkspace: false,
+      isOpenWorkspace: false,
+    });
+  });
+
+  it("falls back to an existing parent workspace or parent folder when closer root is missing", () => {
+    const missingInner = (root: string) => root !== "/repo/packages/app";
+    expect(
+      resolveMissingCliFileWorkspace(
+        {
+          filePath: "/repo/packages/app/todo.md",
+          rawFilePath: "/repo/packages/app/todo.md",
+        },
+        {
+          openWorkspaceRoots: ["/repo"],
+          knownWorkspaceRoots: ["/repo/packages/app"],
+          platform: "linux",
+          exists: missingInner,
+        },
+      ),
+    ).toEqual({
+      filePath: "/repo/packages/app/todo.md",
+      workspaceRoot: "/repo",
+      isNewWorkspace: false,
+      isOpenWorkspace: true,
+    });
+
+    expect(
+      resolveMissingCliFileWorkspace(
+        {
+          filePath: "/gone-ws/sub/todo.md",
+          rawFilePath: "/gone-ws/sub/todo.md",
+        },
+        {
+          openWorkspaceRoots: [],
+          knownWorkspaceRoots: ["/gone-ws"],
+          platform: "linux",
+          exists: () => false,
+        },
+      ),
+    ).toEqual({
+      filePath: "/gone-ws/sub/todo.md",
+      workspaceRoot: "/gone-ws/sub",
+      isNewWorkspace: true,
+      isOpenWorkspace: false,
+    });
+  });
+
+  it("rejects sibling prefix matches and supports symlink rawFilePath fallback", () => {
+    expect(
+      resolveMissingCliFileWorkspace(
+        { filePath: "/home/me/proj2/new.md", rawFilePath: "/home/me/proj2/new.md" },
+        {
+          openWorkspaceRoots: ["/home/me/proj"],
+          knownWorkspaceRoots: [],
+          platform: "linux",
+          exists: () => true,
+        },
+      ),
+    ).toEqual({
+      filePath: "/home/me/proj2/new.md",
+      workspaceRoot: "/home/me/proj2",
+      isNewWorkspace: true,
+      isOpenWorkspace: false,
+    });
+
+    expect(
+      resolveMissingCliFileWorkspace(
+        { filePath: "/real/store/new.md", rawFilePath: "/link-ws/docs/new.md" },
+        {
+          openWorkspaceRoots: [],
+          knownWorkspaceRoots: ["/link-ws"],
+          platform: "linux",
+          exists: () => true,
+        },
+      ),
+    ).toEqual({
+      filePath: "/real/store/new.md",
+      workspaceRoot: "/link-ws",
+      isNewWorkspace: false,
+      isOpenWorkspace: false,
+    });
+  });
+});
+
+describe("planMissingCliFileTargets", () => {
+  it("routes open workspace prompts separately and groups pending launch prompts with dedupe", () => {
+    const exists = vi.fn(() => true);
+    const plan = planMissingCliFileTargets({
+      files: [
+        { filePath: "/open-ws/a.md", rawFilePath: "/open-ws/a.md" },
+        { filePath: "/open-ws/a.md", rawFilePath: "/open-ws/a.md" },
+        { filePath: "/known-ws/sub/b.md", rawFilePath: "/known-ws/sub/b.md" },
+        { filePath: "/known-ws/other/c.md", rawFilePath: "/known-ws/other/c.md" },
+        { filePath: "/scratch/d.md", rawFilePath: "/scratch/d.md" },
+        { filePath: "/scratch/e.md", rawFilePath: "/scratch/e.md" },
+      ],
+      openWorkspaceRoots: ["/open-ws"],
+      knownWorkspaceRoots: ["/known-ws"],
+      platform: "linux",
+      exists,
+    });
+
+    expect([...plan.openWindowPrompts.entries()]).toEqual([
+      [
+        "/open-ws",
+        [{ filePath: "/open-ws/a.md", workspaceRoot: "/open-ws", isNewWorkspace: false }],
+      ],
+    ]);
+    expect([...plan.pendingLaunchPrompts.entries()]).toEqual([
+      [
+        "/known-ws",
+        [
+          { filePath: "/known-ws/sub/b.md", workspaceRoot: "/known-ws", isNewWorkspace: false },
+          { filePath: "/known-ws/other/c.md", workspaceRoot: "/known-ws", isNewWorkspace: false },
+        ],
+      ],
+      [
+        "/scratch",
+        [
+          { filePath: "/scratch/d.md", workspaceRoot: "/scratch", isNewWorkspace: true },
+          { filePath: "/scratch/e.md", workspaceRoot: "/scratch", isNewWorkspace: true },
+        ],
+      ],
+    ]);
+    expect(exists).toHaveBeenCalledTimes(2);
+  });
+
+  it("groups Windows paths case-insensitively using win32 dirname", () => {
+    const plan = planMissingCliFileTargets({
+      files: [
+        { filePath: "C:\\Scratch\\one.md", rawFilePath: "C:\\Scratch\\one.md" },
+        { filePath: "c:\\scratch\\two.md", rawFilePath: "c:\\scratch\\two.md" },
+        { filePath: "c:\\Known\\docs\\three.md", rawFilePath: "c:\\Known\\docs\\three.md" },
+      ],
+      openWorkspaceRoots: [],
+      knownWorkspaceRoots: ["C:\\known"],
+      platform: "win32",
+      exists: () => true,
+    });
+
+    expect([...plan.openWindowPrompts.entries()]).toEqual([]);
+    expect([...plan.pendingLaunchPrompts.entries()]).toEqual([
+      [
+        "C:\\Scratch",
+        [
+          { filePath: "C:\\Scratch\\one.md", workspaceRoot: "C:\\Scratch", isNewWorkspace: true },
+          { filePath: "c:\\scratch\\two.md", workspaceRoot: "c:\\scratch", isNewWorkspace: true },
+        ],
+      ],
+      [
+        "C:\\known",
+        [
+          {
+            filePath: "c:\\Known\\docs\\three.md",
+            workspaceRoot: "C:\\known",
+            isNewWorkspace: false,
+          },
+        ],
+      ],
     ]);
   });
 });

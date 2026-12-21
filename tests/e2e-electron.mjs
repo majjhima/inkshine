@@ -1247,6 +1247,226 @@ async function cliKnownWorkspaceReuseFlow() {
   }
 }
 
+function waitProcExit(proc, timeoutMs = 5000) {
+  if (!proc) return Promise.resolve({ exited: false, exitCode: null });
+  if (proc.exitCode !== null) {
+    return Promise.resolve({ exited: true, exitCode: proc.exitCode });
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ exited: proc.exitCode !== null, exitCode: proc.exitCode });
+    }, timeoutMs);
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ exited: true, exitCode: code });
+    });
+  });
+}
+
+// Verifies missing CLI file prompts before creating, respects closest known workspace, and exits cleanly on Cancel/Escape.
+async function cliMissingFilePromptFlow() {
+  const box = makeSandbox({ autosave: false });
+  const knownRoot = path.join(box.tmp, "known-proj");
+  const knownSubDir = path.join(knownRoot, "docs", "specs");
+  const outsideDir = path.join(box.tmp, "outside-scratch");
+  fs.mkdirSync(knownSubDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const outsideCancelFile = path.join(outsideDir, "draft.md");
+  const outsideEscapeFile = path.join(outsideDir, "escaped.md");
+  const insideCreateFile = path.join(knownSubDir, "new-spec.md");
+  const insideCancelFile = path.join(knownSubDir, "canceled-spec.md");
+
+  const knownPath = path.join(box.tmp, "data", "known-workspaces.json");
+  const hotExitPath = path.join(box.tmp, "data", "hot-exit.json");
+  fs.writeFileSync(
+    knownPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      workspaces: [{ path: knownRoot, lastOpenedAt: 1000 }],
+    }),
+  );
+
+  const ok = (p) =>
+    p.then(
+      () => true,
+      () => false,
+    );
+  const readKnownPaths = () =>
+    JSON.parse(fs.readFileSync(knownPath, "utf8")).workspaces.map((w) => w.path);
+  const safeClose = async (app, proc) => {
+    if (!app) return;
+    if (proc && proc.exitCode !== null) return;
+    await app.close().catch(() => {});
+  };
+  const ignoreClosed = (cause) => {
+    if (!/closed/i.test(String(cause))) throw cause;
+  };
+
+  let app1 = null;
+  let proc1 = null;
+  let app2 = null;
+  let proc2 = null;
+  let app3 = null;
+  let proc3 = null;
+  let app4 = null;
+  let proc4 = null;
+  try {
+    // 1. Missing file outside any workspace + click Cancel -> no file, no known workspace, no hot-exit, app exits
+    app1 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(outsideDir, [outsideCancelFile]),
+      cwd: outsideDir,
+      env: box.env,
+    });
+    proc1 = app1.process();
+    const page1 = await app1.firstWindow();
+    page1.setDefaultTimeout(5000);
+    const dialog1 = page1.locator('[role="dialog"][aria-label="Create missing file"]');
+    const cancelOutsideDialogShown = await ok(dialog1.waitFor());
+    const cancelOutsideText = (await dialog1.textContent()) ?? "";
+    const cancelOutsideNoSelector =
+      (await page1.locator('[role="dialog"][aria-label="Workspaces"]').count()) === 0;
+    const cancelOutsideCopyOk =
+      cancelOutsideText.includes("draft.md") &&
+      cancelOutsideText.includes(outsideCancelFile) &&
+      cancelOutsideText.includes("Create file and open new workspace") &&
+      cancelOutsideText.includes(outsideDir);
+    await dialog1.locator("button.create-file-cancel-btn").click().catch(ignoreClosed);
+    const exit1 = await waitProcExit(proc1);
+    if (exit1.exited) app1 = null;
+    const knownAfterCancelOutside = readKnownPaths();
+    const cancelOutsideOk =
+      cancelOutsideDialogShown &&
+      cancelOutsideNoSelector &&
+      cancelOutsideCopyOk &&
+      exit1.exited &&
+      exit1.exitCode === 0 &&
+      !fs.existsSync(outsideCancelFile) &&
+      !knownAfterCancelOutside.includes(outsideDir) &&
+      !fs.existsSync(hotExitPath);
+
+    // 2. Missing file inside existing known workspace + click Create File -> creates inside knownRoot, opens it, no subfolder workspace
+    app2 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(knownSubDir, [insideCreateFile]),
+      cwd: knownSubDir,
+      env: box.env,
+    });
+    proc2 = app2.process();
+    const page2 = await app2.firstWindow();
+    page2.setDefaultTimeout(5000);
+    const dialog2 = page2.locator('[role="dialog"][aria-label="Create missing file"]');
+    const createInsideDialogShown = await ok(dialog2.waitFor());
+    const createInsideText = (await dialog2.textContent()) ?? "";
+    const createInsideCopyOk =
+      createInsideText.includes("new-spec.md") &&
+      createInsideText.includes(insideCreateFile) &&
+      createInsideText.includes("Create in workspace known-proj") &&
+      createInsideText.includes(knownRoot) &&
+      !createInsideText.includes("open new workspace");
+    await dialog2.locator("button.create-file-confirm-btn").click();
+    const createInsideDialogClosed = await ok(dialog2.waitFor({ state: "hidden" }));
+    const createInsideTabOpened = await ok(
+      page2.locator(".tab-pill.active", { hasText: "new-spec.md" }).waitFor(),
+    );
+    const createInsideEditorVisible = await ok(page2.locator(".cm-content").waitFor());
+    const createInsideSidebarOk = await ok(
+      page2.waitForFunction(() =>
+        Boolean(document.querySelector(".sidebar-root-label")?.textContent?.includes("known-proj")),
+      ),
+    );
+    await safeClose(app2, proc2);
+    app2 = null;
+    const knownAfterCreateInside = readKnownPaths();
+    const createInsideOk =
+      createInsideDialogShown &&
+      createInsideCopyOk &&
+      createInsideDialogClosed &&
+      createInsideTabOpened &&
+      createInsideEditorVisible &&
+      createInsideSidebarOk &&
+      fs.existsSync(insideCreateFile) &&
+      knownAfterCreateInside.includes(knownRoot) &&
+      !knownAfterCreateInside.includes(knownSubDir);
+
+    // 3. Missing file inside existing known workspace + click Cancel -> no file, no subfolder workspace, app exits
+    app3 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(knownSubDir, [insideCancelFile]),
+      cwd: knownSubDir,
+      env: box.env,
+    });
+    proc3 = app3.process();
+    const page3 = await app3.firstWindow();
+    page3.setDefaultTimeout(5000);
+    const dialog3 = page3.locator('[role="dialog"][aria-label="Create missing file"]');
+    const cancelInsideDialogShown = await ok(dialog3.waitFor());
+    const cancelInsideText = (await dialog3.textContent()) ?? "";
+    const cancelInsideCopyOk =
+      cancelInsideText.includes("canceled-spec.md") &&
+      cancelInsideText.includes("Create in workspace known-proj") &&
+      cancelInsideText.includes(knownRoot);
+    await dialog3.locator("button.create-file-cancel-btn").click().catch(ignoreClosed);
+    const exit3 = await waitProcExit(proc3);
+    if (exit3.exited) app3 = null;
+    const knownAfterCancelInside = readKnownPaths();
+    const cancelInsideOk =
+      cancelInsideDialogShown &&
+      cancelInsideCopyOk &&
+      exit3.exited &&
+      exit3.exitCode === 0 &&
+      !fs.existsSync(insideCancelFile) &&
+      !knownAfterCancelInside.includes(knownSubDir);
+
+    // 4. Missing file outside any workspace + press Escape -> no file, no new workspace, app exits
+    app4 = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs(outsideDir, [outsideEscapeFile]),
+      cwd: outsideDir,
+      env: box.env,
+    });
+    proc4 = app4.process();
+    const page4 = await app4.firstWindow();
+    page4.setDefaultTimeout(5000);
+    const dialog4 = page4.locator('[role="dialog"][aria-label="Create missing file"]');
+    const escapeOutsideDialogShown = await ok(dialog4.waitFor());
+    await page4.keyboard.press("Escape").catch(ignoreClosed);
+    const exit4 = await waitProcExit(proc4);
+    if (exit4.exited) app4 = null;
+    const knownAfterEscapeOutside = readKnownPaths();
+    const escapeOutsideOk =
+      escapeOutsideDialogShown &&
+      exit4.exited &&
+      exit4.exitCode === 0 &&
+      !fs.existsSync(outsideEscapeFile) &&
+      !knownAfterEscapeOutside.includes(outsideDir);
+
+    return {
+      cancelOutsideOk,
+      createInsideOk,
+      cancelInsideOk,
+      escapeOutsideOk,
+      exit1,
+      exit3,
+      exit4,
+      cancelOutsideCopyOk,
+      createInsideCopyOk,
+      cancelInsideCopyOk,
+      knownAfterCancelOutside,
+      knownAfterCreateInside,
+      knownAfterCancelInside,
+      knownAfterEscapeOutside,
+    };
+  } finally {
+    await safeClose(app1, proc1);
+    await safeClose(app2, proc2);
+    await safeClose(app3, proc3);
+    await safeClose(app4, proc4);
+    fs.rmSync(box.tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (!electronBin) throw new Error("No Electron binary found (set INKSHINE_ELECTRON_BIN).");
   if (!fs.existsSync(mainBundle)) throw new Error(`Missing ${mainBundle}. Run "pnpm build" first.`);
@@ -1629,6 +1849,7 @@ async function main() {
     const trailingNewline = await trailingNewlineFlow();
     const aboutDialog = await aboutDialogFlow();
     const cliKnownWorkspaceReuse = await cliKnownWorkspaceReuseFlow();
+    const cliMissingFilePrompt = await cliMissingFilePromptFlow();
     const checks = {
       noErrors: errors.length === 0,
       autoFocusedOnOpen,
@@ -1744,6 +1965,10 @@ async function main() {
         cliKnownWorkspaceReuse.outerRootMatches &&
         cliKnownWorkspaceReuse.outerSidebarOk &&
         cliKnownWorkspaceReuse.outerKnownOk,
+      cliMissingFilePrompt_cancelOutsideExitsCleanly: cliMissingFilePrompt.cancelOutsideOk,
+      cliMissingFilePrompt_createInsideKnownWorkspace: cliMissingFilePrompt.createInsideOk,
+      cliMissingFilePrompt_cancelInsideKnownWorkspaceExits: cliMissingFilePrompt.cancelInsideOk,
+      cliMissingFilePrompt_escapeOutsideExitsCleanly: cliMissingFilePrompt.escapeOutsideOk,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
 
@@ -1768,6 +1993,7 @@ async function main() {
             trailingNewline,
             aboutDialog,
             cliKnownWorkspaceReuse,
+            cliMissingFilePrompt,
           },
           failed,
           ms: Date.now() - started,

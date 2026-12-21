@@ -12,6 +12,7 @@ import {
   type HostConnectionState,
   type HostConnectionStatus,
   type HotExitWindow,
+  type PendingCreateFileRequest,
   type Result,
   type ReviewComment,
   type SshConnectRequest,
@@ -58,7 +59,12 @@ import {
   resolveShellAppVersion,
   resolveShellDistribution,
 } from "./runtime-info.ts";
-import { type ClassifiedCliFile, planCliFileTargets } from "./workspace-resolution.ts";
+import {
+  type ClassifiedCliFile,
+  isPathWithinWorkspace,
+  planCliFileTargets,
+  planMissingCliFileTargets,
+} from "./workspace-resolution.ts";
 
 // Loaded via runtime require so Electron's built-in module resolves cleanly
 const electron = require("electron") as ElectronModule;
@@ -129,6 +135,9 @@ interface ManagedWindow {
   readonly browserWindow: ElectronBrowserWindow;
   readonly watcher: WorkspaceWatcher;
   initialFiles: string[];
+  pendingCreateFiles?: PendingCreateFileRequest[];
+  contextRequested: boolean;
+  skipFlush?: boolean;
   remoteClient: HttpHostClient | null;
   connectionMode: HostConnectionMode;
   connectionStatus: HostConnectionStatus;
@@ -267,10 +276,12 @@ function classifyTargets(
   cwd: string,
 ): {
   folders: string[];
-  files: ClassifiedCliFile[];
+  existingFiles: ClassifiedCliFile[];
+  missingFiles: ClassifiedCliFile[];
 } {
   const folders: string[] = [];
-  const files: ClassifiedCliFile[] = [];
+  const existingFiles: ClassifiedCliFile[] = [];
+  const missingFiles: ClassifiedCliFile[] = [];
   for (const raw of targets) {
     if (!raw || raw.startsWith("--")) continue;
     const rawFilePath = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd, raw);
@@ -278,18 +289,52 @@ function classifyTargets(
     try {
       const stat = fs.statSync(abs);
       if (stat.isDirectory()) folders.push(abs);
-      else files.push({ filePath: abs, rawFilePath });
-    } catch {
-      // Non-existent file passed on CLI -> treat as file to open/create
-      files.push({ filePath: abs, rawFilePath });
+      else existingFiles.push({ filePath: abs, rawFilePath });
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException)?.code === "ENOENT") {
+        try {
+          fs.lstatSync(abs);
+          // Dangling symlink exists on disk -> let normal open handle/report it
+          existingFiles.push({ filePath: abs, rawFilePath });
+        } catch {
+          missingFiles.push({ filePath: abs, rawFilePath });
+        }
+      } else {
+        existingFiles.push({ filePath: abs, rawFilePath });
+      }
     }
   }
-  return { folders, files };
+  return { folders, existingFiles, missingFiles };
 }
 
-function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]): ManagedWindow {
+function appendUniquePaths(target: string[], additions: readonly string[]): void {
+  for (const filePath of additions) {
+    if (!target.some((existing) => samePathKey(existing, filePath))) {
+      target.push(filePath);
+    }
+  }
+}
+
+function appendUniqueCreateRequests(
+  target: PendingCreateFileRequest[],
+  additions: readonly PendingCreateFileRequest[],
+): void {
+  for (const req of additions) {
+    const reqKey = canonicalizePath(req.filePath);
+    if (!target.some((existing) => samePathKey(canonicalizePath(existing.filePath), reqKey))) {
+      target.push(req);
+    }
+  }
+}
+
+function createEditorWindow(
+  workspaceRoot: string | null,
+  initialFiles: string[],
+  options?: { readonly pendingCreateFiles?: readonly PendingCreateFileRequest[] },
+): ManagedWindow {
   const normalizedRoot = workspaceRoot ? canonicalizePath(workspaceRoot) : null;
   const normalizedInitialFiles = initialFiles.map((f) => canonicalizePath(f));
+  const pendingCreateFiles = options?.pendingCreateFiles ? [...options.pendingCreateFiles] : [];
   if (normalizedRoot) {
     void rememberWorkspaceAndCache(normalizedRoot);
     const existing = windowsByWorkspace.get(normalizedRoot);
@@ -297,13 +342,32 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
       existing.browserWindow.show();
       existing.browserWindow.focus();
       if (normalizedInitialFiles.length > 0) {
-        existing.browserWindow.webContents.send("window:open-paths", normalizedInitialFiles);
+        if (existing.contextRequested) {
+          existing.browserWindow.webContents.send("window:open-paths", normalizedInitialFiles);
+        } else {
+          appendUniquePaths(existing.initialFiles, normalizedInitialFiles);
+        }
+      }
+      if (pendingCreateFiles.length > 0) {
+        if (existing.contextRequested) {
+          existing.browserWindow.webContents.send(
+            "window:confirm-create-files",
+            pendingCreateFiles,
+          );
+        } else {
+          const merged = existing.pendingCreateFiles ?? [];
+          appendUniqueCreateRequests(merged, pendingCreateFiles);
+          existing.pendingCreateFiles = merged;
+        }
       }
       return existing;
     }
   }
 
-  const key = windowKeyFor(normalizedRoot, normalizedInitialFiles[0]);
+  const key = windowKeyFor(
+    normalizedRoot,
+    normalizedInitialFiles[0] ?? pendingCreateFiles[0]?.filePath,
+  );
   const uiDistHtml = path.resolve(__dirname, "..", "..", "ui", "dist", "index.html");
   const preloadPath = path.resolve(__dirname, "preload.cjs");
   const iconPath = path.resolve(__dirname, "..", "assets", "inkshine.png");
@@ -376,6 +440,8 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
     browserWindow: bw,
     watcher,
     initialFiles: normalizedInitialFiles,
+    pendingCreateFiles,
+    contextRequested: false,
     remoteClient: null,
     connectionMode: "local",
     connectionStatus: "connected",
@@ -387,10 +453,13 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
     windowsByWorkspace.set(normalizedRoot, managed);
   }
 
+  const isUnconfirmedPendingLaunch = () =>
+    !managed.workspaceRoot && (managed.pendingCreateFiles?.length ?? 0) > 0;
+
   // Let the renderer save dirty tabs and its session before the window goes away.
   let flushed = false;
   bw.on("close", (event) => {
-    if (flushed) return;
+    if (flushed || managed.skipFlush || isUnconfirmedPendingLaunch()) return;
     (event as { preventDefault(): void }).preventDefault();
     if (managed.onFlushed) return; // flush already in progress
     const finish = () => {
@@ -411,7 +480,13 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
     managed.remoteClient = null;
     windowsByWebContents.delete(webContentsId);
     // Closing the last window (or quitting) is not "closed": a bare launch should bring it back
-    if (!quitting && windowsByWebContents.size > 0 && managed.connectionMode === "local") {
+    if (
+      !quitting &&
+      !managed.skipFlush &&
+      !isUnconfirmedPendingLaunch() &&
+      windowsByWebContents.size > 0 &&
+      managed.connectionMode === "local"
+    ) {
       void settingsStore.markWindowClosed(managed.windowKey);
     }
     if (
@@ -433,9 +508,9 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
 }
 
 function handleOpenRequest(msg: CliOpenMessage): void {
-  const { folders, files } = classifyTargets(msg.targets, msg.cwd);
+  const { folders, existingFiles, missingFiles } = classifyTargets(msg.targets, msg.cwd);
 
-  if (folders.length === 0 && files.length === 0) {
+  if (folders.length === 0 && existingFiles.length === 0 && missingFiles.length === 0) {
     const anyOpen = [...windowsByWebContents.values()][0];
     if (anyOpen && !anyOpen.browserWindow.isDestroyed()) {
       anyOpen.browserWindow.show();
@@ -450,39 +525,98 @@ function handleOpenRequest(msg: CliOpenMessage): void {
     createEditorWindow(folder, []);
   }
 
-  if (files.length === 0) return;
-
-  const openWorkspaceRoots: string[] = [];
-  for (const [wsRoot, win] of windowsByWorkspace.entries()) {
-    if (!win.browserWindow.isDestroyed()) {
-      openWorkspaceRoots.push(wsRoot);
+  if (existingFiles.length > 0) {
+    const openWorkspaceRoots: string[] = [];
+    for (const [wsRoot, win] of windowsByWorkspace.entries()) {
+      if (!win.browserWindow.isDestroyed()) {
+        openWorkspaceRoots.push(wsRoot);
+      }
     }
-  }
 
-  const plan = planCliFileTargets({
-    files,
-    openWorkspaceRoots,
-    knownWorkspaceRoots: knownWorkspaceRootsCache,
-    exists: isDirectorySync,
-  });
+    const plan = planCliFileTargets({
+      files: existingFiles,
+      openWorkspaceRoots,
+      knownWorkspaceRoots: knownWorkspaceRootsCache,
+      exists: isDirectorySync,
+    });
 
-  for (const [wsRoot, groupFiles] of plan.openWindowFiles.entries()) {
-    const owner = windowsByWorkspace.get(wsRoot);
-    if (owner && !owner.browserWindow.isDestroyed()) {
-      owner.browserWindow.show();
-      owner.browserWindow.focus();
-      owner.browserWindow.webContents.send("window:open-paths", groupFiles);
-    } else {
+    for (const [wsRoot, groupFiles] of plan.openWindowFiles.entries()) {
+      const owner = windowsByWorkspace.get(wsRoot);
+      if (owner && !owner.browserWindow.isDestroyed()) {
+        owner.browserWindow.show();
+        owner.browserWindow.focus();
+        if (owner.contextRequested) {
+          owner.browserWindow.webContents.send("window:open-paths", groupFiles);
+        } else {
+          appendUniquePaths(owner.initialFiles, groupFiles);
+        }
+      } else {
+        createEditorWindow(wsRoot, groupFiles);
+      }
+    }
+
+    for (const [wsRoot, groupFiles] of plan.knownWorkspaceFiles.entries()) {
       createEditorWindow(wsRoot, groupFiles);
     }
+
+    for (const [dir, dirFiles] of plan.orphanDirFiles.entries()) {
+      createEditorWindow(dir, dirFiles);
+    }
   }
 
-  for (const [wsRoot, groupFiles] of plan.knownWorkspaceFiles.entries()) {
-    createEditorWindow(wsRoot, groupFiles);
-  }
+  if (missingFiles.length > 0) {
+    const openWorkspaceRoots: string[] = [];
+    for (const [wsRoot, win] of windowsByWorkspace.entries()) {
+      if (!win.browserWindow.isDestroyed()) {
+        openWorkspaceRoots.push(wsRoot);
+      }
+    }
 
-  for (const [dir, dirFiles] of plan.orphanDirFiles.entries()) {
-    createEditorWindow(dir, dirFiles);
+    const missingPlan = planMissingCliFileTargets({
+      files: missingFiles,
+      openWorkspaceRoots,
+      knownWorkspaceRoots: knownWorkspaceRootsCache,
+      exists: isDirectorySync,
+    });
+
+    for (const [wsRoot, targets] of missingPlan.openWindowPrompts.entries()) {
+      const owner = windowsByWorkspace.get(wsRoot);
+      if (owner && !owner.browserWindow.isDestroyed()) {
+        const requests: PendingCreateFileRequest[] = targets.map((target) => ({
+          filePath: target.filePath,
+          workspaceRoot: target.workspaceRoot,
+          isNewWorkspace: false,
+          closeWindowOnCancel: false,
+        }));
+        owner.browserWindow.show();
+        owner.browserWindow.focus();
+        if (owner.contextRequested) {
+          owner.browserWindow.webContents.send("window:confirm-create-files", requests);
+        } else {
+          const merged = owner.pendingCreateFiles ?? [];
+          appendUniqueCreateRequests(merged, requests);
+          owner.pendingCreateFiles = merged;
+        }
+      } else {
+        const requests: PendingCreateFileRequest[] = targets.map((target) => ({
+          filePath: target.filePath,
+          workspaceRoot: target.workspaceRoot,
+          isNewWorkspace: target.isNewWorkspace,
+          closeWindowOnCancel: true,
+        }));
+        createEditorWindow(null, [], { pendingCreateFiles: requests });
+      }
+    }
+
+    for (const targets of missingPlan.pendingLaunchPrompts.values()) {
+      const requests: PendingCreateFileRequest[] = targets.map((target) => ({
+        filePath: target.filePath,
+        workspaceRoot: target.workspaceRoot,
+        isNewWorkspace: target.isNewWorkspace,
+        closeWindowOnCancel: true,
+      }));
+      createEditorWindow(null, [], { pendingCreateFiles: requests });
+    }
   }
 }
 
@@ -584,18 +718,142 @@ function registerIpcHandlers(): void {
   // Read synchronously by preload on every (re)load, so a reload after an in-place switch sees the new folder
   ipcMain.on("window:get-context", (ev) => {
     const managed = getManaged(ev.sender.id);
+    if (managed) managed.contextRequested = true;
     const runtimeInfo = buildRuntimeInfo();
     ev.returnValue = {
       windowId: ev.sender.id,
       windowKey: managed?.windowKey ?? "empty-default",
       workspaceRoot: managed?.remoteClient?.getWorkspaceRoot() ?? managed?.workspaceRoot ?? null,
       initialFiles: managed?.initialFiles ?? [],
+      pendingCreateFiles: managed?.pendingCreateFiles ?? [],
       appVersion: runtimeInfo.appVersion,
       runtimeInfo,
     };
   });
 
   ipcMain.on("window:flushed", (ev) => getManaged(ev.sender.id)?.onFlushed?.());
+
+  ipcMain.handle("window:dismiss-pending-launch", (ev) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed) return;
+    managed.skipFlush = true;
+    managed.pendingCreateFiles = [];
+    if (!managed.browserWindow.isDestroyed()) {
+      managed.browserWindow.close();
+    }
+  });
+
+  ipcMain.handle("workspace:confirm-cli-create", async (ev, rawRequest) => {
+    const managed = getManaged(ev.sender.id);
+    if (!managed || managed.remoteClient) {
+      return err({ _tag: "ValidationError", message: "Window not available for local create" });
+    }
+    const req = (rawRequest ?? {}) as {
+      filePath?: unknown;
+      workspaceRoot?: unknown;
+      isNewWorkspace?: unknown;
+    };
+    const rawFilePath = typeof req.filePath === "string" ? req.filePath.trim() : "";
+    const rawWorkspaceRoot = typeof req.workspaceRoot === "string" ? req.workspaceRoot.trim() : "";
+    const isNewWorkspace = req.isNewWorkspace === true;
+    if (!rawFilePath || !rawWorkspaceRoot) {
+      return err({
+        _tag: "ValidationError",
+        message: "Missing filePath or workspaceRoot for CLI file creation",
+      });
+    }
+
+    const initialCanonicalRoot = canonicalizePath(rawWorkspaceRoot);
+    const initialCanonicalTarget = canonicalizePath(rawFilePath);
+    if (managed.workspaceRoot) {
+      if (!samePathKey(managed.workspaceRoot, initialCanonicalRoot)) {
+        return err({
+          _tag: "PathEscapeError",
+          path: initialCanonicalTarget,
+          root: managed.workspaceRoot,
+        });
+      }
+    } else {
+      const allowed = (managed.pendingCreateFiles ?? []).some(
+        (entry) =>
+          samePathKey(canonicalizePath(entry.filePath), initialCanonicalTarget) &&
+          samePathKey(canonicalizePath(entry.workspaceRoot), initialCanonicalRoot),
+      );
+      if (!allowed) {
+        return err({
+          _tag: "PathEscapeError",
+          path: initialCanonicalTarget,
+          root: initialCanonicalRoot,
+        });
+      }
+    }
+
+    if (!isPathWithinWorkspace(initialCanonicalTarget, initialCanonicalRoot)) {
+      return err({
+        _tag: "PathEscapeError",
+        path: initialCanonicalTarget,
+        root: initialCanonicalRoot,
+      });
+    }
+
+    let canonicalRoot = initialCanonicalRoot;
+    if (isNewWorkspace) {
+      try {
+        await fs.promises.mkdir(canonicalRoot, { recursive: true });
+      } catch (cause) {
+        return err({ _tag: "IoError", path: canonicalRoot, cause: String(cause) });
+      }
+      canonicalRoot = canonicalizePath(canonicalRoot);
+    } else if (!(await isDirectory(canonicalRoot))) {
+      return err({ _tag: "NotFoundError", path: canonicalRoot });
+    }
+
+    const created = await createFileExclusive(initialCanonicalTarget, "", canonicalRoot);
+    let createdPath: string;
+    if (created.ok) {
+      createdPath = created.value.filePath;
+      managed.watcher.markOwnWrite(createdPath);
+    } else if (created.error._tag === "ConflictError") {
+      const confined = await confinePath(canonicalRoot, initialCanonicalTarget, {
+        disallowRoot: true,
+      });
+      if (!confined.ok) return confined;
+      if (await isDirectory(confined.value)) {
+        return err({
+          _tag: "ValidationError",
+          message: `Path is a directory: ${confined.value}`,
+        });
+      }
+      createdPath = confined.value;
+    } else {
+      return created;
+    }
+
+    if (!managed.workspaceRoot) {
+      managed.workspaceRoot = canonicalRoot;
+      managed.windowKey = windowKeyFor(canonicalRoot);
+      const existingOwner = windowsByWorkspace.get(canonicalRoot);
+      if (!existingOwner || existingOwner.browserWindow.isDestroyed()) {
+        windowsByWorkspace.set(canonicalRoot, managed);
+      }
+      managed.watcher.watchRoot(canonicalRoot);
+      await rememberWorkspaceAndCache(canonicalRoot);
+      managed.browserWindow.setTitle(`Inkshine — ${path.basename(canonicalRoot) || canonicalRoot}`);
+    }
+
+    if (managed.pendingCreateFiles) {
+      const createdKey = canonicalizePath(createdPath);
+      managed.pendingCreateFiles = managed.pendingCreateFiles.filter(
+        (entry) => !samePathKey(canonicalizePath(entry.filePath), createdKey),
+      );
+    }
+
+    return ok({
+      filePath: createdPath,
+      workspaceRoot: managed.workspaceRoot,
+      windowKey: managed.windowKey,
+    });
+  });
 
   ipcMain.handle("workspace:get-root", (ev) => {
     const managed = getManaged(ev.sender.id);

@@ -15,7 +15,7 @@
 
 ## Navigation, Files & Tabs
 
-- **Fast CLI Launching (`is` / `inkshine`):** Open folders (`is .`) or individual files (`is plan.md`) with single-instance handoff. Requested CLI files open immediately before background tree indexing finishes.
+- **Fast CLI Launching (`is` / `inkshine`):** Open folders (`is .`) or individual files (`is plan.md`) with single-instance handoff. Requested CLI files open immediately before background tree indexing finishes. Passing a file that does not exist yet prompts for confirmation before creating it (showing the resolved existing workspace or new parent folder); canceling leaves the disk and known workspaces untouched and exits if Inkshine was launched for that file.
 - **Folder Tree (`Ctrl+Shift+E`):**
   - Directories render collapsed by default with **Expand All (`⊞`)**, **Collapse All (`⊟`)**, **Refresh (`↻`)**, and **New File (`+`)** controls on the workspace header bar.
   - Inline create (root or inside any folder), inline rename (`✎`), and safe central-trash delete (`×`).

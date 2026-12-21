@@ -11,6 +11,7 @@
     InkshineHostBridge,
     KnownWorkspaceEntry,
     LineEndingPreference,
+    PendingCreateFileRequest,
     ReviewComment,
     SearchMatch,
     ThemePalette,
@@ -50,6 +51,7 @@
   import ChangesPanel from "./components/ChangesPanel.svelte";
   import ConflictBanner from "./components/ConflictBanner.svelte";
   import ConnectionDialog from "./components/ConnectionDialog.svelte";
+  import CreateFileDialog from "./components/CreateFileDialog.svelte";
   import DiffViewer from "./components/DiffViewer.svelte";
   import FileTreeNodeView from "./components/FileTreeNodeView.svelte";
   import ImageViewer from "./components/ImageViewer.svelte";
@@ -241,6 +243,12 @@
   const pendingCloseTab = $derived(
     pendingClosePath ? (tabs.find((t) => samePath(t.filePath, pendingClosePath)) ?? null) : null,
   );
+  let pendingCreateQueue = $state<PendingCreateFileRequest[]>([
+    ...(hostBridge.initialContext.pendingCreateFiles ?? []),
+  ]);
+  const activeCreateRequest = $derived(pendingCreateQueue[0] ?? null);
+  let createFileBusy = $state(false);
+  let createFileError = $state<string | null>(null);
   let tabsStripEl = $state<HTMLDivElement | undefined>(undefined);
   let tabsOverflowing = $state(false);
   let tabOverflowMenuOpen = $state(false);
@@ -666,11 +674,102 @@
   // Before the window closes: write dirty files (when autosave is on), then the session.
   // Anything not written (autosave off, conflict, error) stays in hot-exit.
   async function flushBeforeClose() {
+    if (!workspaceRoot && tabs.length === 0 && pendingCreateQueue.length > 0) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
     if (hotExitTimer) clearTimeout(hotExitTimer);
     if (settings.autosave) await saveDirtyTabs();
     await settingsSaveQueue.catch(() => undefined);
     await saveSessionNow();
+  }
+
+  function enqueueCreateFilePrompts(requests: readonly PendingCreateFileRequest[]) {
+    if (requests.length === 0) return;
+    const next = [...pendingCreateQueue];
+    for (const req of requests) {
+      if (!next.some((item) => samePath(item.filePath, req.filePath))) {
+        next.push(req);
+      }
+    }
+    pendingCreateQueue = next;
+  }
+
+  async function confirmCreateCliFile() {
+    const req = activeCreateRequest;
+    if (!req || createFileBusy) return;
+    const confirmFn = hostBridge.windowControls.confirmCreateCliFile;
+    if (!confirmFn) {
+      createFileError = "Creating files from CLI launch is unsupported in this host.";
+      return;
+    }
+    createFileBusy = true;
+    createFileError = null;
+    try {
+      const res = await confirmFn({
+        filePath: req.filePath,
+        workspaceRoot: req.workspaceRoot,
+        isNewWorkspace: req.isNewWorkspace,
+      });
+      if (!res.ok) {
+        createFileError =
+          res.error._tag === "ValidationError"
+            ? res.error.message
+            : res.error._tag === "IoError"
+              ? `Could not create file: ${res.error.cause}`
+              : res.error._tag === "NotFoundError"
+                ? `Workspace folder not found: ${res.error.path}`
+                : `Could not create file: ${res.error._tag}`;
+        return;
+      }
+
+      const wasUnattached = workspaceRoot === null;
+      const attachedRoot = res.value.workspaceRoot;
+      if (!workspaceRoot || !samePath(workspaceRoot, attachedRoot)) {
+        workspaceRoot = attachedRoot;
+        windowKey = res.value.windowKey;
+        windowKeyByHostRoot.set(`${connHostKey(connectionState)}|${attachedRoot}`, windowKey);
+      }
+
+      pendingCreateQueue = pendingCreateQueue.slice(1).map((queued) =>
+        samePath(queued.workspaceRoot, attachedRoot)
+          ? {
+              ...queued,
+              workspaceRoot: attachedRoot,
+              isNewWorkspace: false,
+              closeWindowOnCancel: false,
+            }
+          : queued,
+      );
+
+      void refreshWorkspaceTree();
+      void refreshGitAndReviews();
+      const opened = await openFile(res.value.filePath, { skipHistory: true });
+      if (wasUnattached) {
+        await restoreSession();
+        if (opened && tabs.some((t) => samePath(t.filePath, opened))) {
+          activateTab(opened, false, true);
+        }
+      }
+      flashStatus(`Created ${basename(res.value.filePath)}`);
+    } catch (cause) {
+      createFileError = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      createFileBusy = false;
+    }
+  }
+
+  async function cancelCreateCliFile() {
+    const req = activeCreateRequest;
+    if (!req || createFileBusy) return;
+    createFileError = null;
+    const remaining = pendingCreateQueue.slice(1);
+    pendingCreateQueue = remaining;
+    if (req.closeWindowOnCancel && remaining.length === 0 && tabs.length === 0 && !workspaceRoot) {
+      if (hostBridge.windowControls.dismissPendingLaunch) {
+        await hostBridge.windowControls.dismissPendingLaunch();
+      } else {
+        await hostBridge.windowControls.close();
+      }
+    }
   }
 
   function scheduleAutosave() {
@@ -1114,6 +1213,7 @@
       if (
         !isTouch &&
         !paletteOpen &&
+        !activeCreateRequest &&
         !creatingInDir &&
         !renamingPath &&
         !activeDiff &&
@@ -2280,6 +2380,14 @@
   );
 
   function handleGlobalKeydown(event: KeyboardEvent) {
+    if (activeCreateRequest) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        void cancelCreateCliFile();
+      }
+      return;
+    }
     const key = event.key.toLowerCase();
     if (event.key === "Escape" && tabOverflowMenuOpen) {
       tabOverflowMenuOpen = false;
@@ -2386,6 +2494,7 @@
     let unsubExternal: (() => void) | undefined;
     let unsubTheme: (() => void) | undefined;
     let unsubOpen: (() => void) | undefined;
+    let unsubCreatePrompt: (() => void) | undefined;
     let unsubAbout: (() => void) | undefined;
     let unsubSettings: (() => void) | undefined;
     let unsubFlush: (() => void) | undefined;
@@ -2414,6 +2523,10 @@
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     unsubBack = hostBridge.windowControls.onBackRequest?.(() => {
+      if (activeCreateRequest) {
+        void cancelCreateCliFile();
+        return true;
+      }
       if (aboutDialogOpen) {
         aboutDialogOpen = false;
         return true;
@@ -2623,6 +2736,10 @@
         }
       });
 
+      unsubCreatePrompt = hostBridge.windowControls.onCreateFilePrompt?.((requests) => {
+        enqueueCreateFilePrompts(requests);
+      });
+
       unsubAbout = hostBridge.windowControls.onOpenAboutRequest?.(() => {
         aboutDialogOpen = true;
       });
@@ -2639,14 +2756,18 @@
       }
 
       // Load workspace tree, git stats, and prior session without blocking the initial file.
-      void refreshWorkspaceTree();
-      void refreshGitAndReviews();
-      await restoreSession();
-      if (lastOpenedInit && tabs.some((t) => samePath(t.filePath, lastOpenedInit))) {
-        activateTab(lastOpenedInit, false, true);
+      if (workspaceRoot || pendingCreateQueue.length === 0) {
+        void refreshWorkspaceTree();
+        void refreshGitAndReviews();
+        await restoreSession();
+        if (lastOpenedInit && tabs.some((t) => samePath(t.filePath, lastOpenedInit))) {
+          activateTab(lastOpenedInit, false, true);
+        }
       }
       // Nothing to show (first run, or the last window had no folder): offer a workspace
-      if (!workspaceRoot && tabs.length === 0) void openWorkspaceSelector();
+      if (!workspaceRoot && tabs.length === 0 && pendingCreateQueue.length === 0) {
+        void openWorkspaceSelector();
+      }
     })();
 
     return () => {
@@ -2659,6 +2780,7 @@
       unsubExternal?.();
       unsubTheme?.();
       unsubOpen?.();
+      unsubCreatePrompt?.();
       unsubAbout?.();
       unsubSettings?.();
       unsubFlush?.();
@@ -2683,6 +2805,7 @@
     }
   }}
   onfocus={() => {
+    if (!workspaceRoot && pendingCreateQueue.length > 0) return;
     scheduleTreeRefresh(200);
     scheduleGitRefresh(250);
     scheduleOpenTabsSync(150);
@@ -3667,6 +3790,14 @@
     {runtimeInfo}
     onOpenExternalUrl={(url) => void openDocumentLink(url, activePath ?? "")}
     onClose={() => (aboutDialogOpen = false)}
+  />
+
+  <CreateFileDialog
+    request={activeCreateRequest}
+    busy={createFileBusy}
+    errorMessage={createFileError}
+    onConfirm={() => void confirmCreateCliFile()}
+    onCancel={() => void cancelCreateCliFile()}
   />
 </div>
 

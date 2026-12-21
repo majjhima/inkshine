@@ -5,6 +5,7 @@ import type {
   HostConnectionState,
   HotExitWindow,
   InkshineHostBridge,
+  PendingCreateFileRequest,
   SshConnectRequest,
   ThemePalette,
 } from "@inkshine/contracts";
@@ -105,6 +106,16 @@ const hostBridge: InkshineHostBridge = {
       ipcRenderer.on("window:open-settings", handler);
       return () => ipcRenderer.removeListener("window:open-settings", handler);
     },
+    onCreateFilePrompt(listener) {
+      const handler = (_ev: unknown, requests: unknown) =>
+        listener(requests as readonly PendingCreateFileRequest[]);
+      ipcRenderer.on("window:confirm-create-files", handler);
+      return () => ipcRenderer.removeListener("window:confirm-create-files", handler);
+    },
+    confirmCreateCliFile: (request) =>
+      ipcRenderer.invoke("workspace:confirm-cli-create", request) as never,
+    dismissPendingLaunch: () =>
+      ipcRenderer.invoke("window:dismiss-pending-launch") as Promise<void>,
     onFlushRequest(flush) {
       const handler = () => {
         void flush().finally(() => ipcRenderer.send("window:flushed"));

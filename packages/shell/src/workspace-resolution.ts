@@ -25,6 +25,32 @@ export interface CliOpenTargetPlan {
   readonly orphanDirFiles: Map<string, string[]>;
 }
 
+export interface ResolvedMissingCliFile {
+  readonly filePath: string;
+  readonly workspaceRoot: string;
+  readonly isNewWorkspace: boolean;
+  readonly isOpenWorkspace: boolean;
+}
+
+export interface MissingCliFileTarget {
+  readonly filePath: string;
+  readonly workspaceRoot: string;
+  readonly isNewWorkspace: boolean;
+}
+
+export interface PlanMissingCliFileInput {
+  readonly files: readonly ClassifiedCliFile[];
+  readonly openWorkspaceRoots: readonly string[];
+  readonly knownWorkspaceRoots: readonly string[];
+  readonly platform?: NodeJS.Platform;
+  readonly exists?: (root: string) => boolean;
+}
+
+export interface MissingCliFilePlan {
+  readonly openWindowPrompts: Map<string, MissingCliFileTarget[]>;
+  readonly pendingLaunchPrompts: Map<string, MissingCliFileTarget[]>;
+}
+
 interface PreparedCandidate {
   readonly root: string;
   readonly normRoot: string;
@@ -252,4 +278,127 @@ export function planCliFileTargets(input: PlanCliFileTargetsInput): CliOpenTarge
   }
 
   return { openWindowFiles, knownWorkspaceFiles, orphanDirFiles };
+}
+
+function resolveMissingWithPrepared(
+  file: ClassifiedCliFile,
+  openRootByNorm: ReadonlyMap<string, string>,
+  prepared: readonly PreparedCandidate[],
+  platform: NodeJS.Platform,
+  checkExists?: (candidate: PreparedCandidate) => boolean,
+): ResolvedMissingCliFile {
+  let matched = matchPreparedCandidates(file.filePath, prepared, platform, checkExists);
+  if (
+    !matched &&
+    file.rawFilePath &&
+    normalizePathForMatch(file.rawFilePath, platform) !==
+      normalizePathForMatch(file.filePath, platform)
+  ) {
+    matched = matchPreparedCandidates(file.rawFilePath, prepared, platform, checkExists);
+  }
+
+  if (matched) {
+    const openRoot = openRootByNorm.get(matched.normRoot);
+    return {
+      filePath: file.filePath,
+      workspaceRoot: openRoot ?? matched.root,
+      isNewWorkspace: false,
+      isOpenWorkspace: openRoot !== undefined,
+    };
+  }
+
+  const pMod = getPathModule(platform);
+  return {
+    filePath: file.filePath,
+    workspaceRoot: pMod.dirname(file.filePath),
+    isNewWorkspace: true,
+    isOpenWorkspace: false,
+  };
+}
+
+/**
+ * Resolves the workspace root for a single missing CLI file against open and known workspaces,
+ * falling back to its parent directory marked as a new workspace.
+ */
+export function resolveMissingCliFileWorkspace(
+  file: ClassifiedCliFile,
+  input: Omit<PlanMissingCliFileInput, "files">,
+): ResolvedMissingCliFile {
+  const platform = input.platform ?? process.platform;
+  const openRootByNorm = new Map<string, string>();
+  for (const root of input.openWorkspaceRoots) {
+    const normRoot = normalizePathForMatch(root, platform);
+    if (normRoot && !openRootByNorm.has(normRoot)) {
+      openRootByNorm.set(normRoot, root);
+    }
+  }
+  const prepared = prepareCandidates(
+    [...input.openWorkspaceRoots, ...input.knownWorkspaceRoots],
+    platform,
+  );
+  const checkExists = createMemoizedExists(input.exists);
+  return resolveMissingWithPrepared(file, openRootByNorm, prepared, platform, checkExists);
+}
+
+/**
+ * Routes missing CLI file prompts to already-open workspace windows or grouped pending launch
+ * windows, deduplicating identical file paths.
+ */
+export function planMissingCliFileTargets(input: PlanMissingCliFileInput): MissingCliFilePlan {
+  const platform = input.platform ?? process.platform;
+  const openRootByNorm = new Map<string, string>();
+  for (const root of input.openWorkspaceRoots) {
+    const normRoot = normalizePathForMatch(root, platform);
+    if (normRoot && !openRootByNorm.has(normRoot)) {
+      openRootByNorm.set(normRoot, root);
+    }
+  }
+
+  const prepared = prepareCandidates(
+    [...input.openWorkspaceRoots, ...input.knownWorkspaceRoots],
+    platform,
+  );
+  const checkExists = createMemoizedExists(input.exists);
+
+  const openWindowPrompts = new Map<string, MissingCliFileTarget[]>();
+  const pendingLaunchPrompts = new Map<string, MissingCliFileTarget[]>();
+  const pendingKeyByNormRoot = new Map<string, string>();
+  const seenFiles = new Set<string>();
+
+  for (const file of input.files) {
+    const normFile = normalizePathForMatch(file.filePath, platform);
+    if (!normFile || seenFiles.has(normFile)) continue;
+    seenFiles.add(normFile);
+
+    const resolved = resolveMissingWithPrepared(
+      file,
+      openRootByNorm,
+      prepared,
+      platform,
+      checkExists,
+    );
+    const target: MissingCliFileTarget = {
+      filePath: resolved.filePath,
+      workspaceRoot: resolved.workspaceRoot,
+      isNewWorkspace: resolved.isNewWorkspace,
+    };
+
+    if (resolved.isOpenWorkspace) {
+      const list = openWindowPrompts.get(resolved.workspaceRoot);
+      if (list) list.push(target);
+      else openWindowPrompts.set(resolved.workspaceRoot, [target]);
+    } else {
+      const normRoot = normalizePathForMatch(resolved.workspaceRoot, platform);
+      let groupKey = pendingKeyByNormRoot.get(normRoot);
+      if (groupKey === undefined) {
+        groupKey = resolved.workspaceRoot;
+        pendingKeyByNormRoot.set(normRoot, groupKey);
+      }
+      const list = pendingLaunchPrompts.get(groupKey);
+      if (list) list.push(target);
+      else pendingLaunchPrompts.set(groupKey, [target]);
+    }
+  }
+
+  return { openWindowPrompts, pendingLaunchPrompts };
 }
