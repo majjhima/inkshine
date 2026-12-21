@@ -81,6 +81,13 @@ class SshKeyStoreTest {
     assertTrue(edMeta.fingerprint?.startsWith("SHA256:") == true)
     assertTrue(edMeta.publicKey?.startsWith("ssh-ed25519 ") == true)
     assertTrue(edMeta.publicKey?.endsWith("id_ed25519") == true)
+    val edExpectedEntry = SshRemoteCommandBuilder.buildAuthorizedKeysEntry(edMeta.publicKey!!)
+    assertEquals(edExpectedEntry, edMeta.authorizedKeysEntry())
+    assertEquals(edExpectedEntry, edMeta.toJson().optString("authorizedKeysEntry"))
+    assertTrue(
+      edExpectedEntry.startsWith("restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\""),
+    )
+    assertTrue(edExpectedEntry.endsWith("\" ${edMeta.publicKey}"))
 
     // Stored key file is encrypted via cipher and metadata file contains zero private key material
     val encFile = File(tempDir, "ssh/keys/${edMeta.id}.enc")
@@ -415,5 +422,45 @@ class SshKeyStoreTest {
       store.deleteKey(badId)
       assertTrue("Sentinel .bio outside keysDir must remain untouched for '$badId'", sentinelBio.isFile)
     }
+  }
+
+  @Test
+  fun `emits restricted authorizedKeysEntry for generated and legacy keys with publicKey`() {
+    val store = SshKeyStore(tempDir, TestXorCipher())
+    val generated = store.generateEd25519Key("inkshine-gen")
+    val pubKey = generated.publicKey
+    assertNotNull(pubKey)
+
+    val genJson = generated.toJson()
+    val genEntry = genJson.optString("authorizedKeysEntry")
+    assertTrue(genEntry.startsWith("restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\""))
+    assertTrue(genEntry.endsWith("\" $pubKey"))
+    assertEquals(SshRemoteCommandBuilder.buildAuthorizedKeysEntry(pubKey!!), genEntry)
+
+    // Legacy persisted JSON without authorizedKeysEntry derives it automatically on toJson()
+    val legacyJson = org.json.JSONObject().apply {
+      put("id", "legacy-1")
+      put("name", "legacy-key")
+      put("keyType", "ed25519")
+      put("encrypted", false)
+      put("createdAt", 1700000000000L)
+      put("publicKey", pubKey)
+    }
+    val legacyMeta = SshKeyMetadata.fromJson(legacyJson)
+    assertNotNull(legacyMeta)
+    assertEquals(genEntry, legacyMeta!!.toJson().optString("authorizedKeysEntry"))
+
+    // Metadata without publicKey omits authorizedKeysEntry
+    val noPubMeta = SshKeyMetadata(
+      id = "no-pub-1",
+      name = "no-pub",
+      keyType = "ed25519",
+      encrypted = false,
+      fingerprint = null,
+      createdAt = 1700000000000L,
+      publicKey = null,
+    )
+    assertNull(noPubMeta.authorizedKeysEntry())
+    assertFalse(noPubMeta.toJson().has("authorizedKeysEntry"))
   }
 }

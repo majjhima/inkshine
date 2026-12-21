@@ -22,6 +22,28 @@ export function posixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+export function escapeAuthorizedKeysCommand(command: string): string {
+  if (command.includes("\r") || command.includes("\n") || command.includes("\0")) {
+    throw new Error("authorized_keys command cannot contain CR, LF, or NUL characters");
+  }
+  return command.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+export function buildAuthorizedKeysEntry(
+  publicKey: string,
+  remotePlatform: "posix" | "windows" = "posix",
+): string {
+  const cleanKey = publicKey.trim();
+  if (!cleanKey || cleanKey.includes("\r") || cleanKey.includes("\n") || cleanKey.includes("\0")) {
+    throw new Error("SSH public key must be a single non-empty line");
+  }
+  const cmd =
+    remotePlatform === "windows"
+      ? buildWindowsCmdLaunchCommand(null)
+      : buildPosixLaunchCommand(null);
+  return `restrict,port-forwarding,permitopen="127.0.0.1:*",command="${escapeAuthorizedKeysCommand(cmd)}" ${cleanKey}`;
+}
+
 function cmdDoubleQuote(value: string): string {
   if (value.includes('"') || value.includes("%") || value.includes("!")) {
     throw new Error("Workspace path cannot contain quotes or %/! characters on cmd.exe");

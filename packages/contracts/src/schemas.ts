@@ -32,6 +32,7 @@ export const SshKeyInfoSchema = v.object({
   unlockedUntil: v.optional(v.number()),
   biometricEnabled: v.optional(v.boolean()),
   publicKey: v.optional(v.string()),
+  authorizedKeysEntry: v.optional(v.string()),
 });
 export type SshKeyInfo = v.InferOutput<typeof SshKeyInfoSchema>;
 

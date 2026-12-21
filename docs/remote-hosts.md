@@ -15,6 +15,19 @@ Remote SSH host access is **disabled by default** (`remoteHostEnabled: false` an
 - Remote clients cannot change `remoteHostEnabled`, `remoteAllowedRoots`, or `remoteAllowAnyFolder` over the network (`settings.save` strips host policy fields from remote requests).
 - Each SSH connection generates a fresh per-session 256-bit Bearer token passed over `stdin`, tunnels HTTP + SSE inside the SSH session, and sends EOF on disconnect (`--exit-on-stdin-eof`) so the remote `inkshine-host` process terminates cleanly with zero stray background servers.
 
+### Restricted `authorized_keys` Entries
+
+When you generate or select an SSH key with a stored public key in **Host & Storage**, Inkshine builds a single-line restricted OpenSSH `authorized_keys` entry:
+
+```text
+restrict,port-forwarding,permitopen="127.0.0.1:*",command="<escaped inkshine-host launch command>" <public-key>
+```
+
+- **`restrict` + `port-forwarding,permitopen="127.0.0.1:*"`:** Disables PTYs, X11, agent forwarding, user-rc, and arbitrary port forwards while allowing the single loopback forward Inkshine's SSH tunnel needs to reach the ephemeral `127.0.0.1:0` HTTP + SSE port opened by `inkshine-host`.
+- **Forced `command="..."` without `--workspace`:** Locks the key strictly to launching `inkshine-host` (with `--host 127.0.0.1 --port 0 --token-stdin --exit-on-stdin-eof --require-opt-in --print-ready`) and never references `$SSH_ORIGINAL_COMMAND`, preventing command injection.
+- **Automatic workspace opening:** Because the forced command starts `inkshine-host` without `--workspace`, Inkshine sends `workspaces.open` over the authenticated tunnel right after connecting whenever a profile specifies a workspace folder. If that folder is outside `remoteAllowedRoots`, the connection stays open so you can choose an allowed folder.
+- **UI copy controls:** Use **Copy authorized_keys Entry** (or toggle **View authorized_keys** / **Hide authorized_keys**) in **Host & Storage → SSH Host (Built-in Client)**, or use **Copy Raw Public Key** if you need the unrestricted public key line.
+
 ---
 
 ## Built-in SSH Host Setup (Windows, macOS, Linux & Servers)

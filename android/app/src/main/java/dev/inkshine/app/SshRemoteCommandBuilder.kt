@@ -28,6 +28,30 @@ object SshRemoteCommandBuilder {
     return "'" + value.replace("'", "'\\''") + "'"
   }
 
+  fun escapeAuthorizedKeysCommand(command: String): String {
+    if (command.contains('\r') || command.contains('\n') || command.contains('\u0000')) {
+      throw IllegalArgumentException("authorized_keys command cannot contain CR, LF, or NUL characters")
+    }
+    return command.replace("\\", "\\\\").replace("\"", "\\\"")
+  }
+
+  fun buildAuthorizedKeysEntry(publicKey: String, remotePlatform: String = "posix"): String {
+    val cleanKey = publicKey.trim()
+    if (
+      cleanKey.isEmpty() ||
+      cleanKey.contains('\r') ||
+      cleanKey.contains('\n') ||
+      cleanKey.contains('\u0000')
+    ) {
+      throw IllegalArgumentException("SSH public key must be a single non-empty line")
+    }
+    val cmd = when (remotePlatform.lowercase()) {
+      "windows" -> buildWindowsCmdLaunchCommand(null)
+      else -> buildPosixLaunchCommand(null)
+    }
+    return "restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\"${escapeAuthorizedKeysCommand(cmd)}\" $cleanKey"
+  }
+
   fun buildPosixLaunchCommand(workspace: String?): String {
     val ws = sanitizeWorkspaceArg(workspace)
     // Keep the sh -c probe body free of single quotes so it runs identically under sh, bash, zsh, dash, and fish.

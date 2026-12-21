@@ -91,16 +91,38 @@ describe("@inkshine/contracts", () => {
       createdAt: 1700000000000,
     };
     expect(v.safeParse(SshKeyInfoSchema, legacyKey).success).toBe(true);
+    const enrichedWithoutAuthKeys = v.safeParse(SshKeyInfoSchema, {
+      ...legacyKey,
+      fingerprint: "SHA256:abc",
+      unlocked: true,
+      unlockedUntil: 1700000900000,
+      biometricEnabled: false,
+      publicKey: "ssh-ed25519 AAAA test",
+    });
+    expect(enrichedWithoutAuthKeys.success).toBe(true);
+    if (enrichedWithoutAuthKeys.success) {
+      expect(enrichedWithoutAuthKeys.output.authorizedKeysEntry).toBeUndefined();
+    }
+
+    const restrictedEntry =
+      'restrict,port-forwarding,permitopen="127.0.0.1:*",command="sh -c \'...\'" ssh-ed25519 AAAA test';
+    const withAuthKeys = v.safeParse(SshKeyInfoSchema, {
+      ...legacyKey,
+      fingerprint: "SHA256:abc",
+      publicKey: "ssh-ed25519 AAAA test",
+      authorizedKeysEntry: restrictedEntry,
+    });
+    expect(withAuthKeys.success).toBe(true);
+    if (withAuthKeys.success) {
+      expect(withAuthKeys.output.authorizedKeysEntry).toBe(restrictedEntry);
+    }
+
     expect(
       v.safeParse(SshKeyInfoSchema, {
         ...legacyKey,
-        fingerprint: "SHA256:abc",
-        unlocked: true,
-        unlockedUntil: 1700000900000,
-        biometricEnabled: false,
-        publicKey: "ssh-ed25519 AAAA test",
+        authorizedKeysEntry: 123,
       }).success,
-    ).toBe(true);
+    ).toBe(false);
 
     expect(
       v.safeParse(SshAgentStatusSchema, {

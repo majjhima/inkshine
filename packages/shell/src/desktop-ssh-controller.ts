@@ -331,6 +331,11 @@ export class DesktopSshController {
         };
       }
 
+      const requestedWorkspace = req.workspace?.trim();
+      if (requestedWorkspace && !httpClient.getWorkspaceRoot()) {
+        await httpClient.invokeRpc("workspaces.open", { folderPath: requestedWorkspace });
+      }
+
       httpClient.startEventStream();
       return {
         client: httpClient,

@@ -629,4 +629,160 @@ Host prod-notes
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it("opens requested workspace via RPC when forced command starts without --workspace and tolerates disallowed paths", async () => {
+    const allowedDir = path.join(tmpBase, "allowed-forced");
+    const outsideDir = path.join(tmpBase, "outside-forced");
+    const fakeHome = path.join(tmpBase, "home-forced");
+    await fs.mkdir(allowedDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.mkdir(fakeHome, { recursive: true });
+
+    const { pair: clientPair, parsedPub: parsedClientPub } = generateValidEd25519Pair();
+    const clientPrivPath = path.join(tmpBase, "client_forced_ed25519");
+    await fs.writeFile(clientPrivPath, clientPair.private, { encoding: "utf8", mode: 0o600 });
+
+    const { pair: hostPair, parsedPub: parsedHostPub } = generateValidEd25519Pair();
+    const hostFp = sha256Fingerprint(parsedHostPub.getPublicSSH());
+    const activeHostServers: Array<ReturnType<typeof createInkshineHostServer>> = [];
+
+    const sshServer = new SshServer({ hostKeys: [hostPair.private] }, (conn) => {
+      conn.on("error", () => {});
+      conn.on("authentication", (ctx) => {
+        if (ctx.method === "publickey") {
+          const clientPubBlob = parsedClientPub.getPublicSSH();
+          if (ctx.key.data.length !== clientPubBlob.length || !ctx.key.data.equals(clientPubBlob)) {
+            ctx.reject(["publickey"]);
+            return;
+          }
+          if (!ctx.signature) {
+            ctx.accept();
+            return;
+          }
+          if (ctx.blob && parsedClientPub.verify(ctx.blob, ctx.signature, ctx.key.algo)) {
+            ctx.accept();
+            return;
+          }
+        }
+        ctx.reject(["publickey"]);
+      });
+
+      conn.on("ready", () => {
+        conn.on("session", (accept) => {
+          const session = accept();
+          session.on("exec", (acceptExec) => {
+            const stream = acceptExec();
+            let tokenBuf = "";
+            let started = false;
+            let hostInstance: ReturnType<typeof createInkshineHostServer> | null = null;
+            stream.on("data", (chunk: Buffer) => {
+              if (started) return;
+              tokenBuf += chunk.toString("utf8");
+              const nl = tokenBuf.indexOf("\n");
+              if (nl < 0) return;
+              started = true;
+              const token = tokenBuf.slice(0, nl).trim();
+              // Simulate restricted authorized_keys command="..." which omits --workspace.
+              hostInstance = createInkshineHostServer({
+                host: "127.0.0.1",
+                port: 0,
+                token,
+                initialWorkspaceRoot: null,
+                allowedRoots: [allowedDir],
+                dirs: {
+                  config: path.join(tmpBase, "forced-xdg-cfg"),
+                  data: path.join(tmpBase, "forced-xdg-data"),
+                  cache: path.join(tmpBase, "forced-xdg-cache"),
+                },
+              });
+              activeHostServers.push(hostInstance);
+              void hostInstance.start().then((info) => {
+                stream.write(`${JSON.stringify({ port: info.port })}\n`);
+              });
+            });
+            stream.on("end", () => {
+              void hostInstance?.stop().finally(() => {
+                try {
+                  stream.exit(0);
+                  stream.close();
+                } catch {
+                  // Ignore already-closed channel
+                }
+              });
+            });
+          });
+        });
+
+        conn.on("tcpip", (accept, reject, info) => {
+          const upstream = net.connect(info.destPort, info.destIP, () => {
+            const ch = accept();
+            ch.pipe(upstream);
+            upstream.pipe(ch);
+            ch.on("error", () => upstream.destroy());
+            upstream.on("error", () => ch.destroy());
+          });
+          upstream.on("error", () => reject());
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => sshServer.listen(0, "127.0.0.1", resolve));
+    const sshAddr = sshServer.address();
+    if (!sshAddr || typeof sshAddr === "string") {
+      throw new Error("Could not bind test SSH server");
+    }
+
+    try {
+      const store = new DesktopSshStore(
+        dirs,
+        { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
+        fakeHome,
+      );
+      const importedKey = store.importKeyFromPath(clientPrivPath);
+      const controller = new DesktopSshController(
+        store,
+        { INKSHINE_CONFIG_DIR: dirs.config, INKSHINE_DATA_DIR: dirs.data },
+        "linux",
+        fakeHome,
+      );
+
+      const allowedOutcome = await controller.openSshHostClient({
+        request: {
+          host: "127.0.0.1",
+          port: sshAddr.port,
+          username: "tester",
+          keyId: importedKey.id,
+          workspace: allowedDir,
+          remotePlatform: "posix",
+          trustFingerprint: hostFp,
+        },
+        onExternalEvent: () => {},
+        onConnectionLost: () => {},
+      });
+      expect(allowedOutcome.client).not.toBeNull();
+      expect(allowedOutcome.client?.getWorkspaceRoot()).toBe(await fs.realpath(allowedDir));
+      allowedOutcome.client?.close();
+
+      const outsideOutcome = await controller.openSshHostClient({
+        request: {
+          host: "127.0.0.1",
+          port: sshAddr.port,
+          username: "tester",
+          keyId: importedKey.id,
+          workspace: outsideDir,
+          remotePlatform: "posix",
+        },
+        onExternalEvent: () => {},
+        onConnectionLost: () => {},
+      });
+      expect(outsideOutcome.client).not.toBeNull();
+      expect(outsideOutcome.client?.getWorkspaceRoot()).toBeNull();
+      outsideOutcome.client?.close();
+    } finally {
+      for (const s of activeHostServers) {
+        await s.stop();
+      }
+      await new Promise<void>((resolve) => sshServer.close(() => resolve()));
+    }
+  });
 });

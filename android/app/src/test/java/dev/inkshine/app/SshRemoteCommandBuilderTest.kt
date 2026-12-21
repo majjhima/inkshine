@@ -61,4 +61,79 @@ class SshRemoteCommandBuilderTest {
       SshRemoteCommandBuilder.classifyLaunchFailure(2, "Permission denied"),
     )
   }
+
+  @Test
+  fun `escapes authorized_keys command and rejects control breaks`() {
+    assertEquals(
+      """a\\\"b\\c""",
+      SshRemoteCommandBuilder.escapeAuthorizedKeysCommand("""a\"b\c"""),
+    )
+
+    for (bad in listOf("echo hi\n", "echo hi\r", "echo hi\u0000")) {
+      var threw = false
+      try {
+        SshRemoteCommandBuilder.escapeAuthorizedKeysCommand(bad)
+      } catch (_: IllegalArgumentException) {
+        threw = true
+      }
+      assertTrue("Expected IllegalArgumentException for control char in command", threw)
+    }
+  }
+
+  @Test
+  fun `builds restricted authorized_keys entry for posix and windows`() {
+    val pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest inkshine-android"
+    val posixEntry = SshRemoteCommandBuilder.buildAuthorizedKeysEntry("  $pubKey\n")
+    val expectedPosixCmd = SshRemoteCommandBuilder.escapeAuthorizedKeysCommand(
+      SshRemoteCommandBuilder.buildPosixLaunchCommand(null),
+    )
+    assertEquals(
+      "restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\"$expectedPosixCmd\" $pubKey",
+      posixEntry,
+    )
+    assertTrue(posixEntry.startsWith("restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\""))
+    assertTrue(posixEntry.endsWith("\" $pubKey"))
+    assertFalse(posixEntry.contains('\n'))
+    assertFalse(posixEntry.contains('\r'))
+    assertFalse(posixEntry.contains('\u0000'))
+    assertFalse(posixEntry.contains("SSH_ORIGINAL_COMMAND"))
+    assertFalse(posixEntry.contains("--workspace"))
+    assertTrue(posixEntry.contains("--host 127.0.0.1 --port 0 --token-stdin --exit-on-stdin-eof --require-opt-in --print-ready"))
+    assertTrue(posixEntry.contains("\\\"\$HOME/.local/bin/inkshine-host\\\""))
+    assertTrue(posixEntry.contains("\\\"\$(command -v inkshine-host 2>/dev/null || true)\\\""))
+
+    val windowsEntry = SshRemoteCommandBuilder.buildAuthorizedKeysEntry(pubKey, remotePlatform = "windows")
+    val expectedWinCmd = SshRemoteCommandBuilder.escapeAuthorizedKeysCommand(
+      SshRemoteCommandBuilder.buildWindowsCmdLaunchCommand(null),
+    )
+    assertEquals(
+      "restrict,port-forwarding,permitopen=\"127.0.0.1:*\",command=\"$expectedWinCmd\" $pubKey",
+      windowsEntry,
+    )
+    assertTrue(windowsEntry.contains("\\\"%USERPROFILE%\\\\.local\\\\bin\\\\inkshine-host.cmd\\\""))
+    assertFalse(windowsEntry.contains('\n'))
+    assertFalse(windowsEntry.contains('\r'))
+    assertFalse(windowsEntry.contains('\u0000'))
+    assertFalse(windowsEntry.contains("SSH_ORIGINAL_COMMAND"))
+    assertFalse(windowsEntry.contains("--workspace"))
+    assertTrue(windowsEntry.endsWith("\" $pubKey"))
+  }
+
+  @Test
+  fun `rejects blank multiline and nul public keys in authorized_keys entry`() {
+    for (badKey in listOf(
+      "   ",
+      "ssh-ed25519 AAAA\nssh-ed25519 BBBB",
+      "ssh-ed25519 AAAA\rfoo",
+      "ssh-ed25519 AAAA\u0000",
+    )) {
+      var threw = false
+      try {
+        SshRemoteCommandBuilder.buildAuthorizedKeysEntry(badKey)
+      } catch (_: IllegalArgumentException) {
+        threw = true
+      }
+      assertTrue("Expected IllegalArgumentException for invalid public key '$badKey'", threw)
+    }
+  }
 }

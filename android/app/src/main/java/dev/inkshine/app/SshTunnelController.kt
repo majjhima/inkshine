@@ -553,6 +553,11 @@ class SshTunnelController(
         )
       }
 
+      val requestedWorkspace = params.workspace?.trim()?.takeIf { it.isNotEmpty() }
+      if (requestedWorkspace != null && backend.getWorkspaceRoot().isNullOrEmpty()) {
+        backend.invokeRpc("workspaces.open", JSONObject().put("folderPath", requestedWorkspace))
+      }
+
       backend.startEventStream()
       thread(isDaemon = true, name = "InkshineSshWatch") {
         try {

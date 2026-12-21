@@ -98,6 +98,12 @@ data class SshKeyMetadata(
   val biometricEnabled: Boolean = false,
   val publicKey: String? = null,
 ) {
+  fun authorizedKeysEntry(): String? =
+    publicKey
+      ?.trim()
+      ?.takeIf { it.isNotEmpty() }
+      ?.let { runCatching { SshRemoteCommandBuilder.buildAuthorizedKeysEntry(it) }.getOrNull() }
+
   fun toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("name", name)
@@ -107,6 +113,7 @@ data class SshKeyMetadata(
     put("createdAt", createdAt)
     put("biometricEnabled", biometricEnabled)
     if (!publicKey.isNullOrBlank()) put("publicKey", publicKey)
+    authorizedKeysEntry()?.let { put("authorizedKeysEntry", it) }
   }
 
   companion object {

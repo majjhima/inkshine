@@ -80,6 +80,8 @@
   let genKeyPassphrase = $state("");
   let genKeyEnableBiometric = $state(true);
   let copiedPublicKey = $state(false);
+  let showAuthorizedKeys = $state(false);
+  let copiedAuthorizedKeys = $state(false);
 
   let browsePath = $state("");
   let browseParent = $state<string | null>(null);
@@ -183,10 +185,16 @@
     genKeyName = "inkshine-android";
     showGenerateSshKey = false;
     copiedPublicKey = false;
+    copiedAuthorizedKeys = false;
+    showAuthorizedKeys = true;
     sshPassphraseNeeded =
       res.value.encrypted && !res.value.unlocked && !res.value.biometricEnabled;
     feedback = `Generated Ed25519 SSH key "${res.value.name}".${
-      res.value.publicKey ? " Copy its public key into your server's authorized_keys." : ""
+      res.value.authorizedKeysEntry
+        ? " Copy the restricted authorized_keys entry below into your server's ~/.ssh/authorized_keys."
+        : res.value.publicKey
+          ? " Copy its public key into your server's authorized_keys."
+          : ""
     }`;
   }
 
@@ -245,6 +253,21 @@
     }
   }
 
+  async function copySelectedAuthorizedKeysEntry() {
+    const entry = selectedSshKey?.authorizedKeysEntry?.trim();
+    if (!entry) return;
+    try {
+      await navigator.clipboard.writeText(entry);
+      copiedAuthorizedKeys = true;
+      feedback = `Copied restricted authorized_keys entry for "${selectedSshKey?.name ?? "SSH key"}".`;
+      setTimeout(() => {
+        copiedAuthorizedKeys = false;
+      }, 2200);
+    } catch {
+      feedback = "Clipboard unavailable — unable to copy authorized_keys entry.";
+    }
+  }
+
   async function lockSelectedSshKey() {
     if (!connection.lockSshKey || !selectedSshKey) return;
     busy = true;
@@ -298,6 +321,10 @@
     sshPort = profile.port;
     sshUsername = profile.username;
     sshKeyId = profile.keyId ?? "";
+    copiedAuthorizedKeys = false;
+    if (!sshKeyId) {
+      showAuthorizedKeys = false;
+    }
     sshWorkspace = profile.workspace ?? "";
     sshProxyJump = profile.proxyJump ?? "";
     sshRemotePlatform = profile.remotePlatform ?? "auto";
@@ -340,6 +367,8 @@
       copiedSetup = false;
       copiedExternalSsh = false;
       copiedPublicKey = false;
+      showAuthorizedKeys = false;
+      copiedAuthorizedKeys = false;
       showGenerateSshKey = false;
       genKeyName = "inkshine-android";
       genKeyPassphrase = "";
@@ -455,6 +484,8 @@
       await refreshSshLists();
       sshKeyId = res.value.id;
       sshPassphrase = "";
+      copiedAuthorizedKeys = false;
+      showAuthorizedKeys = false;
       sshPassphraseNeeded = res.value.encrypted;
       feedback = `Imported SSH key "${res.value.name}" (${res.value.keyType}).`;
     }
@@ -474,6 +505,8 @@
     sshPassphrase = "";
     sshPassphraseNeeded = false;
     copiedPublicKey = false;
+    showAuthorizedKeys = false;
+    copiedAuthorizedKeys = false;
     await refreshSshLists();
   }
 
@@ -923,6 +956,10 @@
                     sshPassphrase = "";
                     sshPassphraseNeeded = false;
                     copiedPublicKey = false;
+                    copiedAuthorizedKeys = false;
+                    if (!sshKeyId) {
+                      showAuthorizedKeys = false;
+                    }
                   }}
                 >
                   <option value="">
@@ -952,7 +989,7 @@
                 {/if}
               </div>
 
-              {#if connection.importSshKey || connection.generateSshKey || selectedSshKey?.publicKey}
+              {#if connection.importSshKey || connection.generateSshKey || selectedSshKey?.authorizedKeysEntry || selectedSshKey?.publicKey}
                 <div class="card-actions">
                   {#if connection.importSshKey}
                     <button
@@ -981,6 +1018,24 @@
                       Generate Key…
                     </button>
                   {/if}
+                  {#if selectedSshKey?.authorizedKeysEntry}
+                    <button
+                      type="button"
+                      class="btn mini primary"
+                      disabled={busy}
+                      onclick={() => void copySelectedAuthorizedKeysEntry()}
+                    >
+                      {copiedAuthorizedKeys ? "Copied!" : "Copy authorized_keys Entry"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn mini"
+                      disabled={busy}
+                      onclick={() => (showAuthorizedKeys = !showAuthorizedKeys)}
+                    >
+                      {showAuthorizedKeys ? "Hide authorized_keys" : "View authorized_keys"}
+                    </button>
+                  {/if}
                   {#if selectedSshKey?.publicKey}
                     <button
                       type="button"
@@ -988,9 +1043,48 @@
                       disabled={busy}
                       onclick={() => void copySelectedPublicKey()}
                     >
-                      {copiedPublicKey ? "Copied!" : "Copy Public Key"}
+                      {copiedPublicKey ? "Copied!" : "Copy Raw Public Key"}
                     </button>
                   {/if}
+                </div>
+              {/if}
+
+              {#if showAuthorizedKeys && selectedSshKey?.authorizedKeysEntry}
+                <div class="agent-panel" role="group" aria-label="Restricted authorized_keys entry">
+                  <div class="agent-title">Restricted authorized_keys Entry</div>
+                  <div class="agent-note">
+                    Add this line to <code>~/.ssh/authorized_keys</code> on your host. This key is
+                    locked to running <code>inkshine-host</code> with loopback forwarding
+                    (<code>127.0.0.1</code>) only.
+                  </div>
+                  <textarea
+                    class="authorized-keys-textarea"
+                    readonly
+                    rows={4}
+                    aria-label="Restricted authorized_keys entry"
+                    value={selectedSshKey.authorizedKeysEntry}
+                    onclick={(e) => e.currentTarget.select()}
+                  ></textarea>
+                  <div class="card-actions">
+                    <button
+                      type="button"
+                      class="btn mini primary"
+                      disabled={busy}
+                      onclick={() => void copySelectedAuthorizedKeysEntry()}
+                    >
+                      {copiedAuthorizedKeys ? "Copied!" : "Copy authorized_keys Entry"}
+                    </button>
+                    {#if selectedSshKey.publicKey}
+                      <button
+                        type="button"
+                        class="btn mini"
+                        disabled={busy}
+                        onclick={() => void copySelectedPublicKey()}
+                      >
+                        {copiedPublicKey ? "Copied!" : "Copy Raw Public Key"}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
               {/if}
 
@@ -2019,5 +2113,22 @@
     font-size: 11px;
     color: var(--ink-muted-fg);
     line-height: 1.35;
+  }
+  .authorized-keys-textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--ink-border);
+    background: var(--ink-bg);
+    color: var(--ink-fg);
+    font-family: ui-monospace, monospace;
+    font-size: 11.5px;
+    line-height: 1.4;
+    resize: vertical;
+    word-break: break-all;
+    outline: none;
+  }
+  .authorized-keys-textarea:focus {
+    border-color: var(--ink-accent);
   }
 </style>
