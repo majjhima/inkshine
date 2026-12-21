@@ -3346,6 +3346,9 @@
     workspaces={knownWorkspaces}
     currentRoot={workspaceRoot}
     supportsMultipleWindows={hostBridge.windowControls.supportsMultipleWindows ?? true}
+    {connectionState}
+    platform={hostBridge.windowControls.platform}
+    remoteHostEnabled={settings.remoteHostEnabled}
     onOpenConnection={hostBridge.connection ? () => (connectionDialogOpen = true) : undefined}
     onOpen={(folder, newWindow) => void openWorkspace(folder, newWindow)}
     onForget={(folder) => void forgetWorkspace(folder)}

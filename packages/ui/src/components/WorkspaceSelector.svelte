@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { type KnownWorkspaceEntry, sortKnownWorkspaces } from "@inkshine/contracts";
+  import {
+    type HostConnectionState,
+    type KnownWorkspaceEntry,
+    type WindowControlAdapter,
+    sortKnownWorkspaces,
+  } from "@inkshine/contracts";
+  import { describeActiveHost } from "../lib/host-label.ts";
   import { modalFocus } from "../lib/modal-focus.ts";
 
   interface Props {
@@ -7,6 +13,9 @@
     workspaces: readonly KnownWorkspaceEntry[];
     currentRoot: string | null;
     supportsMultipleWindows?: boolean;
+    connectionState?: HostConnectionState;
+    platform?: WindowControlAdapter["platform"];
+    remoteHostEnabled?: boolean;
     onOpenConnection?: () => void;
     // folderPath null means "pick with the native folder dialog"
     onOpen: (folderPath: string | null, newWindow: boolean) => void;
@@ -19,6 +28,9 @@
     workspaces,
     currentRoot,
     supportsMultipleWindows = true,
+    connectionState,
+    platform,
+    remoteHostEnabled = false,
     onOpenConnection,
     onOpen,
     onForget,
@@ -27,6 +39,12 @@
   let sortBy = $state<"recent" | "name">("recent");
   let selectedIndex = $state(0);
   let boxEl = $state<HTMLDivElement | undefined>(undefined);
+
+  const effectiveConnection = $derived<HostConnectionState | undefined>(
+    connectionState ??
+      (platform === "android" ? { mode: "local-saf", status: "connected" } : undefined),
+  );
+  const hostInfo = $derived(describeActiveHost(effectiveConnection, remoteHostEnabled));
 
   // Row 0 is "Open folder…", rows 1..n are known workspaces
   const rows = $derived<(KnownWorkspaceEntry | null)[]>([
@@ -81,28 +99,69 @@
     >
       <div class="ws-header">
         <span class="ws-title">Workspaces</span>
-        <div class="ws-header-actions">
-          {#if onOpenConnection}
-            <button
-              type="button"
-              class="ws-conn-btn"
-              onclick={() => {
-                onClose();
-                onOpenConnection();
-              }}
+        <button
+          type="button"
+          class="ws-sort"
+          aria-label={`Sorted by ${sortBy === "recent" ? "last visited" : "name"}. Switch sort`}
+          onclick={() => (sortBy = sortBy === "recent" ? "name" : "recent")}
+        >
+          Sort: {sortBy === "recent" ? "Last visited" : "Name"}
+        </button>
+      </div>
+      <div
+        class="ws-active-host"
+        role="region"
+        aria-label="Active host and storage"
+        data-testid="ws-active-host"
+        data-status={hostInfo.status}
+      >
+        <div class="ws-host-info">
+          <div class="ws-host-primary">
+            <span
+              class="ws-host-dot"
+              class:connected={hostInfo.status === "connected"}
+              class:connecting={hostInfo.status === "connecting"}
+              class:error={hostInfo.status === "error"}
+              class:disconnected={hostInfo.status === "disconnected"}
+              title={hostInfo.statusLabel}
+              aria-hidden="true"
+            ></span>
+            <span class="ws-host-kicker">Host:</span>
+            <span class="ws-host-label" title={hostInfo.label}>{hostInfo.label}</span>
+            {#if hostInfo.badge}
+              <span class="ws-host-badge">{hostInfo.badge}</span>
+            {/if}
+          </div>
+          {#if hostInfo.status !== "connected" || hostInfo.detail}
+            <div
+              class="ws-host-sub"
+              class:error={hostInfo.status === "error"}
+              title={hostInfo.detail ?? hostInfo.statusLabel}
             >
-              Host / Remote…
-            </button>
+              {#if hostInfo.status !== "connected"}
+                <span class="ws-host-status">{hostInfo.statusLabel}</span>
+              {/if}
+              {#if hostInfo.status !== "connected" && hostInfo.detail}
+                <span class="ws-host-sep" aria-hidden="true">·</span>
+              {/if}
+              {#if hostInfo.detail}
+                <span class="ws-host-detail">{hostInfo.detail}</span>
+              {/if}
+            </div>
           {/if}
+        </div>
+        {#if onOpenConnection}
           <button
             type="button"
-            class="ws-sort"
-            aria-label={`Sorted by ${sortBy === "recent" ? "last visited" : "name"}. Switch sort`}
-            onclick={() => (sortBy = sortBy === "recent" ? "name" : "recent")}
+            class="ws-conn-btn"
+            onclick={() => {
+              onClose();
+              onOpenConnection();
+            }}
           >
-            Sort: {sortBy === "recent" ? "Last visited" : "Name"}
+            Host &amp; Storage…
           </button>
-        </div>
+        {/if}
       </div>
       <div class="palette-list" role="listbox" aria-label="Known workspaces">
         {#each rows as row, idx (row?.path ?? "")}
@@ -203,15 +262,98 @@
     border-bottom: 1px solid var(--ink-border);
     background: var(--ink-bg);
   }
-  .ws-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
   .ws-title {
     font-size: 13.5px;
     font-weight: 600;
     color: var(--ink-fg);
+  }
+  .ws-active-host {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--ink-border);
+    background: color-mix(in srgb, var(--ink-bg) 55%, var(--ink-surface));
+  }
+  .ws-host-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .ws-host-primary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ws-host-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--ink-muted-fg);
+  }
+  .ws-host-dot.connected {
+    background: var(--ink-green);
+  }
+  .ws-host-dot.connecting {
+    background: var(--ink-yellow);
+  }
+  .ws-host-dot.error {
+    background: var(--ink-red);
+  }
+  .ws-host-dot.disconnected {
+    background: var(--ink-muted-fg);
+  }
+  .ws-host-kicker {
+    font-size: 11px;
+    color: var(--ink-muted-fg);
+    flex-shrink: 0;
+  }
+  .ws-host-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-fg);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ws-host-badge {
+    font-size: 10px;
+    line-height: 1.3;
+    padding: 1px 6px;
+    border-radius: 99px;
+    border: 1px solid var(--ink-green);
+    color: var(--ink-green);
+    background: color-mix(in srgb, var(--ink-green) 14%, transparent);
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .ws-host-sub {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding-left: 13px;
+    font-size: 11px;
+    color: var(--ink-muted-fg);
+    min-width: 0;
+  }
+  .ws-host-sub.error {
+    color: var(--ink-red);
+  }
+  .ws-host-status,
+  .ws-host-sep {
+    flex-shrink: 0;
+  }
+  .ws-host-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .ws-row {
     display: flex;
@@ -268,6 +410,10 @@
     border-radius: 5px;
     cursor: pointer;
   }
+  .ws-conn-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
   .ws-actions button:hover,
   .ws-conn-btn:hover,
   .ws-sort:hover {
@@ -286,6 +432,11 @@
     }
     .palette-list {
       max-height: min(360px, 55dvh);
+    }
+    .ws-active-host {
+      padding: 9px 14px;
+      flex-wrap: wrap;
+      gap: 8px;
     }
     .ws-row {
       padding: 11px 12px;
