@@ -120,6 +120,7 @@ export interface WindowControlAdapter {
   openFileDialog(): Promise<string | null>;
   openExternalUrl?(url: string): Promise<void>;
   onOpenPathsRequest(listener: (paths: readonly string[]) => void): Unsubscribe;
+  onOpenAboutRequest?(listener: () => void): Unsubscribe;
   /** Main calls this before the window closes; it closes once the returned promise settles. */
   onFlushRequest(flush: () => Promise<void>): Unsubscribe;
   /** Optional mobile back button / gesture handler; return true if handled to prevent app exit. */
@@ -205,6 +206,14 @@ export interface HostConnectionAdapter {
   disconnectSsh?(): Promise<Result<HostConnectionState, AppError>>;
 }
 
+export interface AppRuntimeInfo {
+  readonly appVersion: string;
+  readonly distribution?: "appimage" | "packaged" | "portable" | "development";
+  readonly electronVersion?: string;
+  readonly chromiumVersion?: string;
+  readonly nodeVersion?: string;
+}
+
 export interface InkshineHostBridge {
   readonly workspace: WorkspaceAdapter;
   readonly settings: SettingsAdapter;
@@ -218,5 +227,7 @@ export interface InkshineHostBridge {
     readonly windowKey: string;
     readonly workspaceRoot: string | null;
     readonly initialFiles: readonly string[];
+    readonly appVersion?: string;
+    readonly runtimeInfo?: AppRuntimeInfo;
   };
 }

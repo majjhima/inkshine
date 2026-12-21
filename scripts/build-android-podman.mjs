@@ -5,10 +5,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveVersion } from "./resolve-version.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const androidDir = path.join(repoRoot, "android");
+const resolvedVersion = resolveVersion({ repoRoot });
 
 const args = new Set(process.argv.slice(2));
 const isRelease = args.has("--release");
@@ -111,7 +113,16 @@ if (isRelease && keystorePath && fs.existsSync(keystorePath)) {
   }
 }
 
-podmanRunArgs.push(imageTag, "gradle", "-p", "/workspace/android", "--no-daemon", ...gradleTasks);
+podmanRunArgs.push(
+  imageTag,
+  "gradle",
+  "-p",
+  "/workspace/android",
+  "--no-daemon",
+  `-PversionName=${resolvedVersion.version}`,
+  `-PversionCode=${resolvedVersion.versionCode}`,
+  ...gradleTasks,
+);
 
 const runRes = spawnSync("podman", podmanRunArgs, { stdio: "inherit" });
 if (runRes.status !== 0) {

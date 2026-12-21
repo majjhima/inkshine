@@ -31,6 +31,7 @@ interface AndroidInitialContextPayload {
   readonly windowKey?: string;
   readonly workspaceRoot?: string | null;
   readonly initialFiles?: readonly string[];
+  readonly appVersion?: string;
   readonly safeAreaInsets?: AndroidSafeAreaInsets;
 }
 
@@ -186,6 +187,7 @@ export function createAndroidHostBridge(
       windowKey: rawInitial.windowKey ?? "android-default",
       workspaceRoot: rawInitial.workspaceRoot ?? null,
       initialFiles: rawInitial.initialFiles ?? [],
+      ...(rawInitial.appVersion ? { appVersion: rawInitial.appVersion } : {}),
     },
     workspace: {
       getWorkspaceRoot: () => callNative<string | null>("workspace.getRoot"),

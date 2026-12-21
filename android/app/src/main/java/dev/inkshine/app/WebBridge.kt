@@ -161,11 +161,19 @@ class WebBridge(
     val filesArr = JSONArray()
     initialFilesToOpen.forEach { filesArr.put(it) }
 
+    val appVersion = runCatching {
+      @Suppress("DEPRECATION")
+      context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
     return JSONObject().apply {
       put("windowKey", windowKey)
       put("workspaceRoot", root ?: JSONObject.NULL)
       put("initialFiles", filesArr)
       put("safeAreaInsets", initialSafeInsets)
+      if (appVersion != null) {
+        put("appVersion", appVersion)
+      }
     }.toString()
   }
 

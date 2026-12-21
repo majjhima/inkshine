@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveVersion } from "./resolve-version.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -35,6 +36,8 @@ for (const file of requiredFiles) {
 }
 
 const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+const resolvedVersion = resolveVersion({ repoRoot });
+const appVersion = resolvedVersion.version;
 
 fs.rmSync(stageDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(stageDir, "shell", "dist"), { recursive: true });
@@ -61,7 +64,7 @@ fs.cpSync(uiDistDir, path.join(stageDir, "ui", "dist"), { recursive: true });
 
 const stagedPkg = {
   name: rootPkg.name,
-  version: rootPkg.version,
+  version: appVersion,
   description: rootPkg.description,
   license: rootPkg.license,
   author: {
@@ -78,4 +81,4 @@ fs.writeFileSync(
   "utf8",
 );
 
-console.log(`Staged desktop app in ${path.relative(repoRoot, stageDir)} (v${rootPkg.version})`);
+console.log(`Staged desktop app in ${path.relative(repoRoot, stageDir)} (v${appVersion})`);

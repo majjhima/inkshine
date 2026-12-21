@@ -36,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -50,8 +52,15 @@ jobs:
           gradle-version: 8.11.1
       - run: pnpm install --frozen-lockfile
       - run: pnpm android:sync-assets
+      - name: Compute Android version properties
+        id: ver
+        run: |
+          VER="$(node scripts/resolve-version.mjs)"
+          CODE="$(node -e 'import("./scripts/resolve-version.mjs").then((m) => console.log(m.resolveVersion().versionCode))')"
+          echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
       - name: Run Kotlin unit tests and build debug APK
-        run: gradle -p android --no-daemon testDebugUnitTest assembleDebug
+        run: gradle -p android --no-daemon -PversionName="${{ steps.ver.outputs.version_name }}" -PversionCode="${{ steps.ver.outputs.version_code }}" testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v7
         with:
           name: inkshine-android-debug

@@ -1075,6 +1075,62 @@ async function trailingNewlineFlow() {
   }
 }
 
+// Verifies About dialog opened from statusbar version button and Command Palette shows version.
+async function aboutDialogFlow() {
+  const box = makeSandbox({ autosave: false });
+  const versionJsonPath = path.join(repoRoot, "packages", "shell", "dist", "version.json");
+  const versionMeta = fs.existsSync(versionJsonPath)
+    ? JSON.parse(fs.readFileSync(versionJsonPath, "utf8"))
+    : JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const expectedVersion = `v${versionMeta.version}`;
+  const noteFile = path.join(box.ws, "note.md");
+  fs.writeFileSync(noteFile, "hello\n");
+  const app = await _electron.launch({
+    executablePath: electronBin,
+    args: launchArgs(box.ws, [noteFile]),
+    cwd: box.ws,
+    env: box.env,
+  });
+  const ok = (p) =>
+    p.then(
+      () => true,
+      () => false,
+    );
+  try {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(5000);
+    await page.waitForSelector(".cm-content");
+
+    const aboutDialog = page.locator('[role="dialog"][aria-label="About Inkshine"]');
+    await page.locator("button.status-version").click();
+    const aboutFromStatusbar =
+      (await ok(aboutDialog.waitFor())) &&
+      ((await aboutDialog.textContent()) ?? "").includes(expectedVersion);
+    await page.keyboard.press("Escape");
+    const aboutClosedOnEsc = await ok(aboutDialog.waitFor({ state: "hidden" }));
+
+    await page.keyboard.press("Control+Shift+P");
+    await page.locator(".palette-input").fill("About Inkshine");
+    await page.keyboard.press("Enter");
+    const aboutFromPalette =
+      (await ok(aboutDialog.waitFor())) &&
+      ((await aboutDialog.textContent()) ?? "").includes(expectedVersion);
+    await aboutDialog.locator("button.about-close-btn").click();
+    const aboutClosedOnBtn = await ok(aboutDialog.waitFor({ state: "hidden" }));
+
+    return {
+      aboutFromStatusbar,
+      aboutClosedOnEsc,
+      aboutFromPalette,
+      aboutClosedOnBtn,
+      expectedVersion,
+    };
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(box.tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (!electronBin) throw new Error("No Electron binary found (set INKSHINE_ELECTRON_BIN).");
   if (!fs.existsSync(mainBundle)) throw new Error(`Missing ${mainBundle}. Run "pnpm build" first.`);
@@ -1455,6 +1511,7 @@ async function main() {
     const m3 = await m3GitDiffAndReviewFlow();
     const externalReload = await externalReloadFlow();
     const trailingNewline = await trailingNewlineFlow();
+    const aboutDialog = await aboutDialogFlow();
     const checks = {
       noErrors: errors.length === 0,
       autoFocusedOnOpen,
@@ -1556,6 +1613,11 @@ async function main() {
         trailingNewline.zeroByteBeforeSave &&
         trailingNewline.trailingNewlineSaved &&
         trailingNewline.cleanAndLineOne,
+      aboutDialog_statusbarAndPaletteShowVersion:
+        aboutDialog.aboutFromStatusbar &&
+        aboutDialog.aboutClosedOnEsc &&
+        aboutDialog.aboutFromPalette &&
+        aboutDialog.aboutClosedOnBtn,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
 
@@ -1578,6 +1640,7 @@ async function main() {
             m3,
             externalReload,
             trailingNewline,
+            aboutDialog,
           },
           failed,
           ms: Date.now() - started,

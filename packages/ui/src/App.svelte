@@ -39,6 +39,7 @@
     textOf,
   } from "@inkshine/editor-core";
   import { onMount } from "svelte";
+  import AboutDialog from "./components/AboutDialog.svelte";
   import CommandPalette, { type PaletteItem } from "./components/CommandPalette.svelte";
   import ChangesPanel from "./components/ChangesPanel.svelte";
   import ConflictBanner from "./components/ConflictBanner.svelte";
@@ -137,6 +138,11 @@
     hostBridge.windowControls.platform === "linux" ||
     hostBridge.windowControls.platform === "darwin" ||
     hostBridge.windowControls.platform === "win32";
+  const appVersion =
+    hostBridge.initialContext.appVersion ??
+    (typeof __INKSHINE_VERSION__ === "string" ? __INKSHINE_VERSION__ : "0.0.0-dev");
+  const runtimeInfo = hostBridge.initialContext.runtimeInfo;
+  let aboutDialogOpen = $state(false);
   const defaultLineEnding: LineEnding =
     hostBridge.windowControls.platform === "win32" ? "\r\n" : "\n";
   let connectionState = $state<HostConnectionState>({
@@ -2063,6 +2069,14 @@
       label: `Theme: Use ${pref[0]?.toUpperCase()}${pref.slice(1)}`,
       run: () => void updateSettings({ theme: pref }),
     }))),
+    {
+      id: "cmd-about",
+      label: "Help: About Inkshine",
+      detail: `Show installed version (v${appVersion}) and app information`,
+      run: () => {
+        aboutDialogOpen = true;
+      },
+    },
   ]);
 
   const filePaletteItems = $derived<PaletteItem[]>(
@@ -2174,6 +2188,7 @@
     let unsubExternal: (() => void) | undefined;
     let unsubTheme: (() => void) | undefined;
     let unsubOpen: (() => void) | undefined;
+    let unsubAbout: (() => void) | undefined;
     let unsubFlush: (() => void) | undefined;
     let unsubBack: (() => void) | undefined;
     let unsubConnection: (() => void) | undefined;
@@ -2200,6 +2215,10 @@
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     unsubBack = hostBridge.windowControls.onBackRequest?.(() => {
+      if (aboutDialogOpen) {
+        aboutDialogOpen = false;
+        return true;
+      }
       if (connectionDialogOpen) {
         connectionDialogOpen = false;
         return true;
@@ -2401,6 +2420,10 @@
         }
       });
 
+      unsubAbout = hostBridge.windowControls.onOpenAboutRequest?.(() => {
+        aboutDialogOpen = true;
+      });
+
       // Open requested CLI files immediately so huge directories like $HOME never delay first paint.
       let lastOpenedInit: string | null = null;
       for (const initFile of hostBridge.initialContext.initialFiles) {
@@ -2429,6 +2452,7 @@
       unsubExternal?.();
       unsubTheme?.();
       unsubOpen?.();
+      unsubAbout?.();
       unsubFlush?.();
       unsubBack?.();
       unsubConnection?.();
@@ -3238,7 +3262,9 @@
         >
           + Comment
         </button>
-        <span class="status-sep">·</span>
+        {#if !isCompact || Boolean(hostBridge.connection)}
+          <span class="status-sep">·</span>
+        {/if}
       {/if}
       {#if hostBridge.connection}
         <button
@@ -3290,6 +3316,21 @@
         <span class="status-sep">·</span>
         <span>{palette?.name ?? "Theme"}</span>
       {/if}
+      {#if !isCompact ||
+        Boolean(hostBridge.connection) ||
+        Boolean(activeTextTab?.dirty) ||
+        Boolean(activeTextTab && workspaceRoot && hostBridge.reviewStore)}
+        <span class="status-sep">·</span>
+      {/if}
+      <button
+        type="button"
+        class="status-btn status-version"
+        title={`About Inkshine (v${appVersion})`}
+        aria-label="About Inkshine"
+        onclick={() => (aboutDialogOpen = true)}
+      >
+        v{appVersion}
+      </button>
     </div>
   </footer>
 
@@ -3327,6 +3368,15 @@
       onClose={() => (connectionDialogOpen = false)}
     />
   {/if}
+
+  <AboutDialog
+    open={aboutDialogOpen}
+    {appVersion}
+    platform={hostBridge.windowControls.platform}
+    {runtimeInfo}
+    onOpenExternalUrl={(url) => void openDocumentLink(url, activePath ?? "")}
+    onClose={() => (aboutDialogOpen = false)}
+  />
 </div>
 
 <style>
@@ -3429,6 +3479,12 @@
     min-height: calc(24px + var(--ink-safe-bottom, 0px));
     padding: 3px calc(10px + var(--ink-safe-right, 0px))
       calc(3px + var(--ink-safe-bottom, 0px)) calc(10px + var(--ink-safe-left, 0px));
+  }
+  .app-root.compact .status-version {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .app-root.compact .sidebar-tabs button {
     min-height: 32px;

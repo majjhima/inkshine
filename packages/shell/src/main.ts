@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   type AppError,
+  type AppRuntimeInfo,
   type ContentHash,
   type EditorSettings,
   type HostConnectionMode,
@@ -51,10 +52,51 @@ import {
   syncRemoteHostShim,
 } from "./remote-host-shim.ts";
 import { selectWindowsToRestore } from "./restore-policy.ts";
+import {
+  isPackagedElectronBundle,
+  resolveShellAppVersion,
+  resolveShellDistribution,
+} from "./runtime-info.ts";
 
 // Loaded via runtime require so Electron's built-in module resolves cleanly
 const electron = require("electron") as ElectronModule;
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = electron;
+
+declare const __INKSHINE_VERSION__: string | undefined;
+
+const packagedBundle = isPackagedElectronBundle({
+  appIsPackaged: app.isPackaged,
+  defaultApp: (process as { defaultApp?: boolean }).defaultApp,
+});
+
+function resolveAppVersion(): string {
+  return resolveShellAppVersion({
+    packagedBundle,
+    electronAppVersion: typeof app.getVersion === "function" ? app.getVersion() : undefined,
+    bundledVersion: typeof __INKSHINE_VERSION__ === "string" ? __INKSHINE_VERSION__ : undefined,
+  });
+}
+
+function resolveDistribution(): AppRuntimeInfo["distribution"] {
+  return resolveShellDistribution({
+    packagedBundle,
+    platform: process.platform,
+    env: process.env,
+    dirName: __dirname,
+  });
+}
+
+function buildRuntimeInfo(): AppRuntimeInfo {
+  const appVersion = resolveAppVersion();
+  const versions = process.versions as Record<string, string | undefined>;
+  return {
+    appVersion,
+    distribution: resolveDistribution(),
+    ...(versions.electron ? { electronVersion: versions.electron } : {}),
+    ...(versions.chrome ? { chromiumVersion: versions.chrome } : {}),
+    ...(versions.node ? { nodeVersion: versions.node } : {}),
+  };
+}
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 async function openSafeExternalUrl(rawUrl: string): Promise<void> {
@@ -233,7 +275,7 @@ function createEditorWindow(workspaceRoot: string | null, initialFiles: string[]
   const uiDistHtml = path.resolve(__dirname, "..", "..", "ui", "dist", "index.html");
   const preloadPath = path.resolve(__dirname, "preload.cjs");
   const iconPath = path.resolve(__dirname, "..", "assets", "inkshine.png");
-  const devUrl = app.isPackaged ? undefined : process.env.INKSHINE_DEV_URL;
+  const devUrl = packagedBundle ? undefined : process.env.INKSHINE_DEV_URL;
 
   const bw = new BrowserWindow({
     width: 1200,
@@ -492,11 +534,14 @@ function registerIpcHandlers(): void {
   // Read synchronously by preload on every (re)load, so a reload after an in-place switch sees the new folder
   ipcMain.on("window:get-context", (ev) => {
     const managed = getManaged(ev.sender.id);
+    const runtimeInfo = buildRuntimeInfo();
     ev.returnValue = {
       windowId: ev.sender.id,
       windowKey: managed?.windowKey ?? "empty-default",
       workspaceRoot: managed?.remoteClient?.getWorkspaceRoot() ?? managed?.workspaceRoot ?? null,
       initialFiles: managed?.initialFiles ?? [],
+      appVersion: runtimeInfo.appVersion,
+      runtimeInfo,
     };
   });
 
@@ -1213,7 +1258,7 @@ app.on("open-file", (event, rawPath) => {
 });
 
 let hasSingleInstanceLock = true;
-if (app.isPackaged && app.requestSingleInstanceLock) {
+if (packagedBundle && app.requestSingleInstanceLock) {
   hasSingleInstanceLock = app.requestSingleInstanceLock();
   if (!hasSingleInstanceLock) {
     app.quit();
@@ -1240,7 +1285,19 @@ function configureApplicationMenu(): void {
       {
         label: "Inkshine",
         submenu: [
-          { role: "about" },
+          {
+            label: "About Inkshine",
+            click: () => {
+              const target = [...windowsByWebContents.values()].find(
+                (win) => !win.browserWindow.isDestroyed(),
+              );
+              if (target) {
+                target.browserWindow.show();
+                target.browserWindow.focus();
+                target.browserWindow.webContents.send("window:open-about");
+              }
+            },
+          },
           { type: "separator" },
           { role: "services" },
           { type: "separator" },
@@ -1305,11 +1362,7 @@ if (hasSingleInstanceLock) {
       }
     });
 
-    const initialMsg = parseElectronLaunchArgs(
-      process.argv,
-      Boolean(app.isPackaged),
-      process.cwd(),
-    );
+    const initialMsg = parseElectronLaunchArgs(process.argv, packagedBundle, process.cwd());
     const combinedTargets =
       pendingOpenFiles.length > 0
         ? [...initialMsg.targets, ...pendingOpenFiles.splice(0)]

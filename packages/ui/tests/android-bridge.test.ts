@@ -60,6 +60,16 @@ describe("android-bridge", () => {
     expect(bridge.windowControls.supportsMultipleWindows).toBe(false);
   });
 
+  it("forwards appVersion when provided by native initialContext", () => {
+    const { bridge } = setupBridge({
+      windowKey: "android-ws-1",
+      workspaceRoot: "/notes",
+      initialFiles: [],
+      appVersion: "1.2.3",
+    });
+    expect(bridge.initialContext.appVersion).toBe("1.2.3");
+  });
+
   it("resolves relative and external asset URLs cleanly", () => {
     const { bridge } = setupBridge();
     expect(bridge.workspace.resolveAssetUrl("/notes/README.md", "img/diagram.png")).toBe(

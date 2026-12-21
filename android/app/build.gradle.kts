@@ -6,7 +6,7 @@ plugins {
 }
 
 val requestedVersionName = (project.findProperty("versionName") as String?)
-  ?.takeIf { it.isNotBlank() } ?: "0.1.0"
+  ?.takeIf { it.isNotBlank() } ?: "0.2.0"
 val requestedVersionCode = (project.findProperty("versionCode") as String?)
   ?.toIntOrNull() ?: 1
 

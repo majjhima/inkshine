@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -56,6 +56,48 @@ function findElectronBin() {
   return null;
 }
 
+function readBuiltVersion() {
+  const versionFile = path.join(shellDir, "dist", "version.json");
+  if (fs.existsSync(versionFile)) {
+    try {
+      const info = JSON.parse(fs.readFileSync(versionFile, "utf8"));
+      if (typeof info.version === "string" && info.version.trim()) {
+        return info.version.trim();
+      }
+    } catch {
+      // Fall back to package.json
+    }
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(shellDir, "package.json"), "utf8"));
+  return typeof pkg.version === "string" ? pkg.version : "0.0.0-dev";
+}
+
+function probeElectronRuntime(electronBin) {
+  if (electronBin) {
+    try {
+      const probe = execFileSync(
+        electronBin,
+        [
+          "-e",
+          'const v=process.versions;if(v&&v.electron){const p=["Electron "+v.electron];if(v.chrome)p.push("Chromium "+v.chrome);if(v.node)p.push("Node "+v.node);console.log(p.join(" \\u00b7 "));}',
+        ],
+        {
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+          encoding: "utf8",
+          timeout: 2000,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      ).trim();
+      if (probe.startsWith("Electron ")) {
+        return probe;
+      }
+    } catch {
+      // Fall back to current Node version
+    }
+  }
+  return process.versions.node ? `Node ${process.versions.node}` : "";
+}
+
 async function main() {
   const cwd = process.cwd();
   const parsed = parseArgs(process.argv.slice(2));
@@ -64,8 +106,19 @@ async function main() {
     process.exit(0);
   }
   if (parsed.version) {
-    const pkg = JSON.parse(fs.readFileSync(path.join(shellDir, "package.json"), "utf8"));
-    console.log(`inkshine ${pkg.version}`);
+    const version = readBuiltVersion();
+    const platformLabel =
+      process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
+    const distributionLabel = shellDir.startsWith("/usr/lib/inkshine")
+      ? "Installed"
+      : "Development";
+    const runtimeSummary = probeElectronRuntime(findElectronBin());
+    const lines = [`Inkshine v${version}`, `Platform: ${platformLabel} (${distributionLabel})`];
+    if (runtimeSummary) {
+      lines.push(`Runtime: ${runtimeSummary}`);
+    }
+    lines.push("License: MIT", "Copyright: Copyright © 2026 Matthew S. Moore");
+    console.log(lines.join("\n"));
     process.exit(0);
   }
   if (parsed.error) {

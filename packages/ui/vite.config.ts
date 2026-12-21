@@ -1,5 +1,8 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { type Plugin, defineConfig } from "vite";
+import { resolveVersion } from "../../scripts/resolve-version.mjs";
+
+const appVersion = resolveVersion().version;
 
 const PRODUCTION_CSP = [
   "default-src 'self'",
@@ -27,6 +30,9 @@ function productionCspPlugin(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [svelte(), productionCspPlugin()],
+  define: {
+    __INKSHINE_VERSION__: JSON.stringify(appVersion),
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

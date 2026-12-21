@@ -1,6 +1,7 @@
 // Type declarations for Electron main/preload without requiring the 100 MB npm electron binary on Arch Linux
 export interface ElectronApp {
   readonly isPackaged?: boolean;
+  getVersion?(): string;
   setName(name: string): void;
   commandLine: { appendSwitch(key: string, value?: string): void };
   requestSingleInstanceLock?(): boolean;
