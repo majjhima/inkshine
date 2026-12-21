@@ -631,6 +631,7 @@ async function m3GitDiffAndReviewFlow() {
       page.locator('.review-item:has-text("File-level check")').waitFor(),
     );
     await page.locator('.review-item button:has-text("Resolve")').first().click();
+    await page.waitForFunction(() => document.querySelectorAll(".review-item").length === 1);
     await page.locator('.review-item button:has-text("Resolve")').first().click();
     const commentResolved = await ok(
       page.waitForFunction(() => document.querySelectorAll(".review-item").length === 0),
