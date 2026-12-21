@@ -28,8 +28,20 @@ export const SshKeyInfoSchema = v.object({
   encrypted: v.boolean(),
   fingerprint: v.optional(v.string()),
   createdAt: v.number(),
+  unlocked: v.optional(v.boolean()),
+  unlockedUntil: v.optional(v.number()),
+  biometricEnabled: v.optional(v.boolean()),
+  publicKey: v.optional(v.string()),
 });
 export type SshKeyInfo = v.InferOutput<typeof SshKeyInfoSchema>;
+
+export const SshAgentStatusSchema = v.object({
+  unlockedKeyIds: v.array(v.string()),
+  ttlMinutes: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1440)),
+  lockOnScreenOff: v.boolean(),
+  biometricAvailable: v.optional(v.boolean()),
+});
+export type SshAgentStatus = v.InferOutput<typeof SshAgentStatusSchema>;
 
 export const SshHostProfileSchema = v.object({
   id: v.pipe(v.string(), v.minLength(1)),

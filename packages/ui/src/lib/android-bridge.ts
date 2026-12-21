@@ -7,6 +7,7 @@ import {
   type HotExitWindow,
   type InkshineHostBridge,
   type Result,
+  type SshAgentStatus,
   type SshConnectRequest,
   type SshConnectResult,
   type SshHostProfile,
@@ -304,6 +305,21 @@ export function createAndroidHostBridge(
       connectSsh: (request: SshConnectRequest) =>
         callResult<SshConnectResult>("connection.connectSsh", { request }),
       disconnectSsh: () => callResult<HostConnectionState>("connection.disconnectSsh"),
+      getSshAgentStatus: () => callResult<SshAgentStatus>("connection.getSshAgentStatus"),
+      setSshAgentConfig: (config) =>
+        callResult<SshAgentStatus>("connection.setSshAgentConfig", {
+          ...(config.ttlMinutes !== undefined ? { ttlMinutes: config.ttlMinutes } : {}),
+          ...(config.lockOnScreenOff !== undefined
+            ? { lockOnScreenOff: config.lockOnScreenOff }
+            : {}),
+        }),
+      unlockSshKey: (request) =>
+        callResult<SshAgentStatus>("connection.unlockSshKey", {
+          keyId: request.keyId,
+          ...(request.passphrase !== undefined ? { passphrase: request.passphrase } : {}),
+        }),
+      lockSshKey: (keyId) => callResult<SshAgentStatus>("connection.lockSshKey", { keyId }),
+      lockAllSshKeys: () => callResult<SshAgentStatus>("connection.lockAllSshKeys"),
     },
   };
 }

@@ -3,8 +3,10 @@ package dev.inkshine.app
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.Identity
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
@@ -61,12 +63,31 @@ data class SshConnectOutcome(
 
 class SshTunnelController(
   private val keyStore: SshKeyStore,
+  private val keyAgent: SshKeyAgent = SshKeyAgent(),
 ) {
   companion object {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READY_TIMEOUT_MS = 15_000L
     private const val SERVER_ALIVE_INTERVAL_MS = 15_000
     private const val SERVER_ALIVE_COUNT_MAX = 3
+  }
+
+  private class SingleUseKeyPairIdentity(
+    private val identityName: String,
+    private val keyPair: KeyPair,
+  ) : Identity {
+    override fun setPassphrase(passphrase: ByteArray?): Boolean = true
+    override fun decrypt(): Boolean = true
+    override fun getPublicKeyBlob(): ByteArray? = keyPair.publicKeyBlob?.copyOf()
+    override fun getSignature(data: ByteArray?): ByteArray? =
+      if (data == null) null else keyPair.getSignature(data)
+    override fun getSignature(data: ByteArray?, alg: String?): ByteArray? =
+      if (data == null) null else if (alg == null) keyPair.getSignature(data) else keyPair.getSignature(data, alg)
+    override fun getAlgName(): String = keyPair.keyTypeString ?: ""
+    override fun getName(): String = identityName
+    override fun isEncrypted(): Boolean = false
+    // Disposed deterministically in openSshHostBackend's finally block after jump + target connect.
+    override fun clear() {}
   }
 
   private class HostKeyProbe(
@@ -184,37 +205,9 @@ class SshTunnelController(
     val knownHosts = keyStore.ensureKnownHostsFile()
     val passphraseBytes = params.passphrase?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
     val passwordBytes = params.password?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
-    val rawKeyBytes = if (!params.keyId.isNullOrBlank()) {
-      runCatching { keyStore.loadPrivateKeyBytes(params.keyId) }.getOrNull()
-    } else {
-      null
-    }
-
-    if (!params.keyId.isNullOrBlank() && rawKeyBytes == null) {
-      passphraseBytes?.fill(0)
-      passwordBytes?.fill(0)
-      return SshConnectOutcome(
-        errorMessage = "Selected SSH private key could not be decrypted or is missing.",
-        effectiveHost = effectiveHost,
-        effectivePort = effectivePort,
-        effectiveUsername = effectiveUser,
-      )
-    }
-
-    if (rawKeyBytes != null && passphraseBytes == null) {
-      val selectedMeta = keyStore.findKey(params.keyId!!)
-      if (selectedMeta?.encrypted == true) {
-        rawKeyBytes.fill(0)
-        passwordBytes?.fill(0)
-        return SshConnectOutcome(
-          passphraseRequired = true,
-          errorMessage = "Passphrase required to unlock SSH key '${selectedMeta.name}'.",
-          effectiveHost = effectiveHost,
-          effectivePort = effectivePort,
-          effectiveUsername = effectiveUser,
-        )
-      }
-    }
+    val selectedKeyId = params.keyId?.trim()?.takeIf { it.isNotEmpty() }
+    var rawKeyBytes: ByteArray? = null
+    var tempUnencryptedKeyPair: KeyPair? = null
 
     var jumpSession: Session? = null
     var targetSession: Session? = null
@@ -235,25 +228,94 @@ class SshTunnelController(
       val jsch = JSch()
       jsch.setKnownHosts(knownHosts.absolutePath)
 
-      if (rawKeyBytes != null) {
-        val keyName = keyStore.findKey(params.keyId!!)?.name ?: "inkshine-ssh-key"
-        val keyCopy = rawKeyBytes.copyOf()
-        try {
-          jsch.addIdentity(keyName, keyCopy, null, passphraseBytes)
-        } catch (ex: JSchException) {
-          val msg = ex.message ?: ex.toString()
-          val needPass = msg.contains("passphrase", ignoreCase = true) ||
-            msg.contains("decrypt", ignoreCase = true)
-          return SshConnectOutcome(
-            passphraseRequired = needPass,
-            errorMessage = if (needPass) "Invalid or missing passphrase for SSH key." else msg,
-            effectiveHost = effectiveHost,
-            effectivePort = effectivePort,
-            effectiveUsername = effectiveUser,
-          )
-        } finally {
-          keyCopy.fill(0)
+      if (selectedKeyId != null) {
+        val unlockedIdentity = keyAgent.getIdentity(selectedKeyId)
+        if (unlockedIdentity != null) {
+          jsch.identityRepository = keyAgent.asIdentityRepository(preferredKeyId = selectedKeyId)
+        } else {
+          rawKeyBytes = runCatching { keyStore.loadPrivateKeyBytes(selectedKeyId) }.getOrNull()
+          val loadedBytes = rawKeyBytes
+          if (loadedBytes == null) {
+            return SshConnectOutcome(
+              errorMessage = "Selected SSH private key could not be decrypted or is missing.",
+              effectiveHost = effectiveHost,
+              effectivePort = effectivePort,
+              effectiveUsername = effectiveUser,
+            )
+          }
+
+          val selectedMeta = keyStore.findKey(selectedKeyId)
+          val keyName = selectedMeta?.name ?: "inkshine-ssh-key"
+          if (selectedMeta?.encrypted == true) {
+            if (passphraseBytes == null) {
+              return SshConnectOutcome(
+                passphraseRequired = true,
+                errorMessage = "Passphrase required to unlock SSH key '${selectedMeta.name}'.",
+                effectiveHost = effectiveHost,
+                effectivePort = effectivePort,
+                effectiveUsername = effectiveUser,
+              )
+            }
+            if (!keyAgent.unlock(selectedKeyId, keyName, loadedBytes, passphraseBytes)) {
+              return SshConnectOutcome(
+                passphraseRequired = true,
+                errorMessage = "Invalid or missing passphrase for SSH key.",
+                effectiveHost = effectiveHost,
+                effectivePort = effectivePort,
+                effectiveUsername = effectiveUser,
+              )
+            }
+            jsch.identityRepository = keyAgent.asIdentityRepository(preferredKeyId = selectedKeyId)
+          } else {
+            val keyCopy = loadedBytes.copyOf()
+            val pair = try {
+              KeyPair.load(jsch, keyCopy, null)
+            } catch (ex: JSchException) {
+              val msg = ex.message ?: ex.toString()
+              val needPass = msg.contains("passphrase", ignoreCase = true) ||
+                msg.contains("decrypt", ignoreCase = true)
+              return SshConnectOutcome(
+                passphraseRequired = needPass,
+                errorMessage = if (needPass) "Invalid or missing passphrase for SSH key." else msg,
+                effectiveHost = effectiveHost,
+                effectivePort = effectivePort,
+                effectiveUsername = effectiveUser,
+              )
+            } finally {
+              keyCopy.fill(0)
+            }
+            if (pair.isEncrypted) {
+              runCatching { pair.dispose() }
+              if (passphraseBytes == null) {
+                return SshConnectOutcome(
+                  passphraseRequired = true,
+                  errorMessage = "Passphrase required to unlock SSH key '$keyName'.",
+                  effectiveHost = effectiveHost,
+                  effectivePort = effectivePort,
+                  effectiveUsername = effectiveUser,
+                )
+              }
+              if (!keyAgent.unlock(selectedKeyId, keyName, loadedBytes, passphraseBytes)) {
+                return SshConnectOutcome(
+                  passphraseRequired = true,
+                  errorMessage = "Invalid or missing passphrase for SSH key.",
+                  effectiveHost = effectiveHost,
+                  effectivePort = effectivePort,
+                  effectiveUsername = effectiveUser,
+                )
+              }
+              jsch.identityRepository = keyAgent.asIdentityRepository(preferredKeyId = selectedKeyId)
+            } else {
+              tempUnencryptedKeyPair = pair
+              jsch.identityRepository = keyAgent.asIdentityRepository(
+                preferredKeyId = null,
+                extraIdentities = listOf(SingleUseKeyPairIdentity(keyName, pair)),
+              )
+            }
+          }
         }
+      } else if (keyAgent.unlockedKeyIds().isNotEmpty()) {
+        jsch.identityRepository = keyAgent.asIdentityRepository()
       }
 
       var connectHost = effectiveHost
@@ -526,6 +588,7 @@ class SshTunnelController(
         effectiveUsername = effectiveUser,
       )
     } finally {
+      runCatching { tempUnencryptedKeyPair?.dispose() }
       rawKeyBytes?.fill(0)
       passphraseBytes?.fill(0)
       passwordBytes?.fill(0)

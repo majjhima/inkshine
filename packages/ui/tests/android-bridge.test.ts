@@ -147,4 +147,80 @@ describe("android-bridge", () => {
     expect(first).toHaveBeenCalledTimes(1);
     unsub1?.();
   });
+
+  it("dispatches SSH key agent status, config, unlock, lock, and lock-all RPCs", async () => {
+    const { bridge, calls, reply } = setupBridge();
+    const status = {
+      unlockedKeyIds: ["k-1"],
+      ttlMinutes: 15,
+      lockOnScreenOff: false,
+      biometricAvailable: false,
+    };
+
+    const statusPromise = bridge.connection?.getSshAgentStatus?.();
+    expect(calls[0]?.method).toBe("connection.getSshAgentStatus");
+    expect(calls[0]?.params).toEqual({});
+    reply(calls[0]?.requestId ?? "", true, { ok: true, value: status });
+    expect(await statusPromise).toEqual({ ok: true, value: status });
+
+    const fullCfgPromise = bridge.connection?.setSshAgentConfig?.({
+      ttlMinutes: 60,
+      lockOnScreenOff: true,
+    });
+    expect(calls[1]?.method).toBe("connection.setSshAgentConfig");
+    expect(calls[1]?.params).toEqual({ ttlMinutes: 60, lockOnScreenOff: true });
+    reply(calls[1]?.requestId ?? "", true, {
+      ok: true,
+      value: { ...status, ttlMinutes: 60, lockOnScreenOff: true },
+    });
+    expect(await fullCfgPromise).toEqual({
+      ok: true,
+      value: { ...status, ttlMinutes: 60, lockOnScreenOff: true },
+    });
+
+    const partialCfgPromise = bridge.connection?.setSshAgentConfig?.({ ttlMinutes: 0 });
+    expect(calls[2]?.method).toBe("connection.setSshAgentConfig");
+    expect(calls[2]?.params).toEqual({ ttlMinutes: 0 });
+    reply(calls[2]?.requestId ?? "", true, { ok: true, value: { ...status, ttlMinutes: 0 } });
+    expect(await partialCfgPromise).toEqual({ ok: true, value: { ...status, ttlMinutes: 0 } });
+
+    const unlockPromise = bridge.connection?.unlockSshKey?.({
+      keyId: "k-1",
+      passphrase: "secret",
+    });
+    expect(calls[3]?.method).toBe("connection.unlockSshKey");
+    expect(calls[3]?.params).toEqual({ keyId: "k-1", passphrase: "secret" });
+    reply(calls[3]?.requestId ?? "", true, { ok: true, value: status });
+    expect(await unlockPromise).toEqual({ ok: true, value: status });
+
+    const unlockNoPassPromise = bridge.connection?.unlockSshKey?.({ keyId: "k-2" });
+    expect(calls[4]?.method).toBe("connection.unlockSshKey");
+    expect(calls[4]?.params).toEqual({ keyId: "k-2" });
+    reply(calls[4]?.requestId ?? "", true, { ok: true, value: status });
+    expect(await unlockNoPassPromise).toEqual({ ok: true, value: status });
+
+    const lockPromise = bridge.connection?.lockSshKey?.("k-1");
+    expect(calls[5]?.method).toBe("connection.lockSshKey");
+    expect(calls[5]?.params).toEqual({ keyId: "k-1" });
+    reply(calls[5]?.requestId ?? "", true, {
+      ok: true,
+      value: { ...status, unlockedKeyIds: [] },
+    });
+    expect(await lockPromise).toEqual({
+      ok: true,
+      value: { ...status, unlockedKeyIds: [] },
+    });
+
+    const lockAllPromise = bridge.connection?.lockAllSshKeys?.();
+    expect(calls[6]?.method).toBe("connection.lockAllSshKeys");
+    expect(calls[6]?.params).toEqual({});
+    reply(calls[6]?.requestId ?? "", true, {
+      ok: true,
+      value: { ...status, unlockedKeyIds: [] },
+    });
+    expect(await lockAllPromise).toEqual({
+      ok: true,
+      value: { ...status, unlockedKeyIds: [] },
+    });
+  });
 });

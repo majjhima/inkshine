@@ -130,4 +130,60 @@ class LocalAppStorageTest {
       tmp.deleteRecursively()
     }
   }
+
+  @Test
+  fun persistsAndClampsSshAgentSettingsWithLegacyDefaults() {
+    val tmp = Files.createTempDirectory("inkshine-android-agent-cfg-test").toFile()
+    try {
+      val storage = LocalAppStorage(tmp)
+
+      val defaults = storage.loadConnectionConfig()
+      assertEquals(15, defaults.sshAgentTtlMinutes)
+      assertFalse(defaults.sshAgentLockOnScreenOff)
+
+      storage.saveConnectionConfig(
+        StoredConnectionConfig(
+          mode = "ssh",
+          remoteUrl = "",
+          remoteToken = "",
+          termuxPort = 48731,
+          sshAgentTtlMinutes = 60,
+          sshAgentLockOnScreenOff = true,
+        ),
+      )
+      val reloaded = storage.loadConnectionConfig()
+      assertEquals(60, reloaded.sshAgentTtlMinutes)
+      assertTrue(reloaded.sshAgentLockOnScreenOff)
+
+      storage.saveConnectionConfig(
+        reloaded.copy(sshAgentTtlMinutes = 0, sshAgentLockOnScreenOff = false),
+      )
+      val unlimited = storage.loadConnectionConfig()
+      assertEquals(0, unlimited.sshAgentTtlMinutes)
+      assertFalse(unlimited.sshAgentLockOnScreenOff)
+
+      storage.saveConnectionConfig(unlimited.copy(sshAgentTtlMinutes = 9999))
+      assertEquals(1440, storage.loadConnectionConfig().sshAgentTtlMinutes)
+      storage.saveConnectionConfig(unlimited.copy(sshAgentTtlMinutes = -5))
+      assertEquals(0, storage.loadConnectionConfig().sshAgentTtlMinutes)
+
+      // Legacy connection.json without agent fields falls back to defaults
+      File(tmp, "connection.json").writeText(
+        """
+        {
+          "mode": "ssh",
+          "remoteUrl": "",
+          "termuxPort": 48731,
+          "sshTarget": "alice@host"
+        }
+        """.trimIndent(),
+        Charsets.UTF_8,
+      )
+      val legacy = storage.loadConnectionConfig()
+      assertEquals(15, legacy.sshAgentTtlMinutes)
+      assertFalse(legacy.sshAgentLockOnScreenOff)
+    } finally {
+      tmp.deleteRecursively()
+    }
+  }
 }

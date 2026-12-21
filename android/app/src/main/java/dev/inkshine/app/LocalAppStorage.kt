@@ -21,6 +21,8 @@ data class StoredConnectionConfig(
   val termuxPort: Int,
   val sshProfileId: String = "",
   val sshTarget: String = "",
+  val sshAgentTtlMinutes: Int = SshKeyAgent.DEFAULT_TTL_MINUTES,
+  val sshAgentLockOnScreenOff: Boolean = false,
 )
 
 class LocalAppStorage(
@@ -250,6 +252,9 @@ class LocalAppStorage(
         termuxPort = obj.optInt("termuxPort", 48731),
         sshProfileId = obj.optString("sshProfileId", ""),
         sshTarget = obj.optString("sshTarget", ""),
+        sshAgentTtlMinutes = obj.optInt("sshAgentTtlMinutes", SshKeyAgent.DEFAULT_TTL_MINUTES)
+          .coerceIn(SshKeyAgent.MIN_TTL_MINUTES, SshKeyAgent.MAX_TTL_MINUTES),
+        sshAgentLockOnScreenOff = obj.optBoolean("sshAgentLockOnScreenOff", false),
       )
     } catch (_: Exception) {
       StoredConnectionConfig("local-saf", "", "", 48731)
@@ -271,6 +276,11 @@ class LocalAppStorage(
       put("termuxPort", config.termuxPort)
       put("sshProfileId", config.sshProfileId)
       put("sshTarget", config.sshTarget)
+      put(
+        "sshAgentTtlMinutes",
+        config.sshAgentTtlMinutes.coerceIn(SshKeyAgent.MIN_TTL_MINUTES, SshKeyAgent.MAX_TTL_MINUTES),
+      )
+      put("sshAgentLockOnScreenOff", config.sshAgentLockOnScreenOff)
     }
     writeAtomic(connectionFile, obj.toString(2) + "\n")
   }

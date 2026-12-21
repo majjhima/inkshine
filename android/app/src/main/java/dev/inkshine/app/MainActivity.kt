@@ -1,7 +1,10 @@
 package dev.inkshine.app
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Color
@@ -20,6 +23,7 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -44,7 +48,9 @@ class MainActivity : AppCompatActivity() {
   private lateinit var safBackend: SafWorkspaceBackend
   private lateinit var storage: LocalAppStorage
   private lateinit var sshKeyStore: SshKeyStore
+  private lateinit var sshKeyAgent: SshKeyAgent
   private lateinit var sshTunnelController: SshTunnelController
+  private var screenOffReceiver: BroadcastReceiver? = null
 
   private var lastInsets: WindowInsetsCompat? = null
   private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
@@ -129,7 +135,27 @@ class MainActivity : AppCompatActivity() {
     safBackend = SafWorkspaceBackend(applicationContext, storage)
     val termuxController = TermuxController(applicationContext)
     sshKeyStore = SshKeyStore(baseDir)
-    sshTunnelController = SshTunnelController(sshKeyStore)
+    val initialConnConfig = storage.loadConnectionConfig()
+    sshKeyAgent = SshKeyAgent(
+      initialTtlMinutes = initialConnConfig.sshAgentTtlMinutes,
+      initialLockOnScreenOff = initialConnConfig.sshAgentLockOnScreenOff,
+    )
+    sshTunnelController = SshTunnelController(sshKeyStore, sshKeyAgent)
+
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+          sshKeyAgent.onScreenOff()
+        }
+      }
+    }
+    screenOffReceiver = receiver
+    ContextCompat.registerReceiver(
+      this,
+      receiver,
+      IntentFilter(Intent.ACTION_SCREEN_OFF),
+      ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
 
     if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
       WebView.setWebContentsDebuggingEnabled(true)
@@ -166,6 +192,7 @@ class MainActivity : AppCompatActivity() {
       safBackend = safBackend,
       termuxController = termuxController,
       sshKeyStore = sshKeyStore,
+      sshKeyAgent = sshKeyAgent,
       sshTunnelController = sshTunnelController,
       hostCallbacks = object : WebBridge.HostUiCallbacks {
         override suspend fun pickSafFolder(): String? {
@@ -361,6 +388,11 @@ class MainActivity : AppCompatActivity() {
     globalLayoutListener = null
     if (listener != null && window.decorView.viewTreeObserver.isAlive) {
       window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+    }
+    val receiver = screenOffReceiver
+    screenOffReceiver = null
+    if (receiver != null) {
+      runCatching { unregisterReceiver(receiver) }
     }
     webBridge.destroy()
     webView.destroy()

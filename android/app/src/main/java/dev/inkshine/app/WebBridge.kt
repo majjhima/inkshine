@@ -19,6 +19,7 @@ class WebBridge(
   val safBackend: SafWorkspaceBackend,
   val termuxController: TermuxController,
   val sshKeyStore: SshKeyStore,
+  val sshKeyAgent: SshKeyAgent,
   val sshTunnelController: SshTunnelController,
   private val hostCallbacks: HostUiCallbacks,
 ) {
@@ -39,6 +40,7 @@ class WebBridge(
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val configLock = Any()
   @Volatile private var destroyed = false
 
   @Volatile private var connectionConfig: StoredConnectionConfig = storage.loadConnectionConfig()
@@ -139,6 +141,7 @@ class WebBridge(
 
   fun destroy() {
     destroyed = true
+    sshKeyAgent.lockAll()
     termuxController.stopBootstrapServer()
     httpBackend?.close()
     httpBackend = null
@@ -318,7 +321,15 @@ class WebBridge(
       }
       "connection.listSshKeys" -> {
         val arr = JSONArray()
-        sshKeyStore.listKeys().forEach { arr.put(it.toJson()) }
+        sshKeyStore.listKeys().forEach { key ->
+          val obj = key.toJson()
+          val until = sshKeyAgent.unlockedUntil(key.id)
+          obj.put("unlocked", until != null)
+          if (until != null && until < Long.MAX_VALUE) {
+            obj.put("unlockedUntil", until)
+          }
+          arr.put(obj)
+        }
         RpcResults.ok(arr)
       }
       "connection.importSshKey" -> {
@@ -334,8 +345,72 @@ class WebBridge(
       }
       "connection.deleteSshKey" -> {
         val keyId = params.optString("keyId").trim()
-        if (keyId.isNotEmpty()) sshKeyStore.deleteKey(keyId)
+        if (keyId.isNotEmpty()) {
+          sshKeyAgent.lockKey(keyId)
+          sshKeyStore.deleteKey(keyId)
+        }
         RpcResults.ok(null)
+      }
+      "connection.getSshAgentStatus" -> RpcResults.ok(sshKeyAgent.statusJson())
+      "connection.setSshAgentConfig" -> {
+        val cfgObj = params.optJSONObject("config") ?: params
+        val ttl = if (cfgObj.has("ttlMinutes") && !cfgObj.isNull("ttlMinutes")) {
+          cfgObj.optInt("ttlMinutes")
+        } else {
+          null
+        }
+        val lockOnScreenOff = if (cfgObj.has("lockOnScreenOff") && !cfgObj.isNull("lockOnScreenOff")) {
+          cfgObj.optBoolean("lockOnScreenOff")
+        } else {
+          null
+        }
+        sshKeyAgent.setConfig(ttlMinutes = ttl, lockOnScreenOff = lockOnScreenOff)
+        synchronized(configLock) {
+          connectionConfig = connectionConfig.copy(
+            sshAgentTtlMinutes = sshKeyAgent.getTtlMinutes(),
+            sshAgentLockOnScreenOff = sshKeyAgent.isLockOnScreenOff(),
+          )
+          storage.saveConnectionConfig(connectionConfig)
+        }
+        RpcResults.ok(sshKeyAgent.statusJson())
+      }
+      "connection.unlockSshKey" -> {
+        val reqObj = params.optJSONObject("request") ?: params
+        val keyId = reqObj.optString("keyId").trim()
+        if (keyId.isEmpty()) {
+          return RpcResults.validationError("SSH key ID is required")
+        }
+        val meta = sshKeyStore.findKey(keyId) ?: return RpcResults.notFound(keyId)
+        val rawKeyBytes = runCatching { sshKeyStore.loadPrivateKeyBytes(keyId) }.getOrNull()
+          ?: return RpcResults.notFound(keyId)
+        val passphraseBytes = reqObj.optString("passphrase", "")
+          .takeIf { it.isNotEmpty() }
+          ?.toByteArray(Charsets.UTF_8)
+        try {
+          val unlocked = sshKeyAgent.unlock(keyId, meta.name, rawKeyBytes, passphraseBytes)
+          if (!unlocked) {
+            val msg = if (meta.encrypted && passphraseBytes == null) {
+              "Passphrase required to unlock SSH key '${meta.name}'."
+            } else {
+              "Invalid passphrase or unsupported SSH key '${meta.name}'."
+            }
+            RpcResults.validationError(msg)
+          } else {
+            RpcResults.ok(sshKeyAgent.statusJson())
+          }
+        } finally {
+          rawKeyBytes.fill(0)
+          passphraseBytes?.fill(0)
+        }
+      }
+      "connection.lockSshKey" -> {
+        val keyId = params.optString("keyId").trim()
+        if (keyId.isNotEmpty()) sshKeyAgent.lockKey(keyId)
+        RpcResults.ok(sshKeyAgent.statusJson())
+      }
+      "connection.lockAllSshKeys" -> {
+        sshKeyAgent.lockAll()
+        RpcResults.ok(sshKeyAgent.statusJson())
       }
       "connection.importSshConfig" -> {
         val picked = hostCallbacks.pickSshConfigFile()

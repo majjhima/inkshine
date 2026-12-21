@@ -5,6 +5,8 @@ import {
   EditorSettingsSchema,
   HotExitTabSchema,
   ReviewCommentSchema,
+  SshAgentStatusSchema,
+  SshKeyInfoSchema,
   err,
   flatMapResult,
   mapResult,
@@ -78,5 +80,63 @@ describe("@inkshine/contracts", () => {
         lineEnding: "crlf",
       }).success,
     ).toBe(true);
+  });
+
+  it("validates legacy and enriched SshKeyInfo and SshAgentStatus schemas", () => {
+    const legacyKey = {
+      id: "k-1",
+      name: "id_ed25519",
+      keyType: "ed25519",
+      encrypted: true,
+      createdAt: 1700000000000,
+    };
+    expect(v.safeParse(SshKeyInfoSchema, legacyKey).success).toBe(true);
+    expect(
+      v.safeParse(SshKeyInfoSchema, {
+        ...legacyKey,
+        fingerprint: "SHA256:abc",
+        unlocked: true,
+        unlockedUntil: 1700000900000,
+        biometricEnabled: false,
+        publicKey: "ssh-ed25519 AAAA test",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      v.safeParse(SshAgentStatusSchema, {
+        unlockedKeyIds: ["k-1"],
+        ttlMinutes: 0,
+        lockOnScreenOff: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(SshAgentStatusSchema, {
+        unlockedKeyIds: [],
+        ttlMinutes: 1440,
+        lockOnScreenOff: true,
+        biometricAvailable: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      v.safeParse(SshAgentStatusSchema, {
+        unlockedKeyIds: [],
+        ttlMinutes: -1,
+        lockOnScreenOff: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      v.safeParse(SshAgentStatusSchema, {
+        unlockedKeyIds: [],
+        ttlMinutes: 1441,
+        lockOnScreenOff: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      v.safeParse(SshAgentStatusSchema, {
+        unlockedKeyIds: [],
+        ttlMinutes: 1.5,
+        lockOnScreenOff: false,
+      }).success,
+    ).toBe(false);
   });
 });

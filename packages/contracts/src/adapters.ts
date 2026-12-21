@@ -9,6 +9,7 @@ import type {
   KnownWorkspace,
   ReviewComment,
   SearchMatch,
+  SshAgentStatus,
   SshConnectRequest,
   SshConnectResult,
   SshHostProfile,
@@ -226,6 +227,17 @@ export interface HostConnectionAdapter {
   forgetSshKnownHost?(host: string, port: number): Promise<Result<void, AppError>>;
   connectSsh?(request: SshConnectRequest): Promise<Result<SshConnectResult, AppError>>;
   disconnectSsh?(): Promise<Result<HostConnectionState, AppError>>;
+  getSshAgentStatus?(): Promise<Result<SshAgentStatus, AppError>>;
+  setSshAgentConfig?(config: {
+    readonly ttlMinutes?: number;
+    readonly lockOnScreenOff?: boolean;
+  }): Promise<Result<SshAgentStatus, AppError>>;
+  unlockSshKey?(request: {
+    readonly keyId: string;
+    readonly passphrase?: string;
+  }): Promise<Result<SshAgentStatus, AppError>>;
+  lockSshKey?(keyId: string): Promise<Result<SshAgentStatus, AppError>>;
+  lockAllSshKeys?(): Promise<Result<SshAgentStatus, AppError>>;
 }
 
 export interface AppRuntimeInfo {

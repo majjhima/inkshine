@@ -6,6 +6,7 @@
     EditorSettings,
     HostConnectionAdapter,
     HostConnectionState,
+    SshAgentStatus,
     SshHostKeyChallenge,
     SshHostProfile,
     SshKeyInfo,
@@ -73,6 +74,7 @@
   let sshPassphraseNeeded = $state(false);
   let sshChallenge = $state<SshHostKeyChallenge | null>(null);
   let sshRemoteDisabled = $state(false);
+  let sshAgentStatus = $state<SshAgentStatus | null>(null);
 
   let browsePath = $state("");
   let browseParent = $state<string | null>(null);
@@ -89,7 +91,14 @@
       connState.status === "connected",
   );
   const sshSupported = $derived(Boolean(connection.connectSsh));
+  const sshAgentSupported = $derived(Boolean(connection.getSshAgentStatus));
   const selectedSshKey = $derived(sshKeys.find((k) => k.id === sshKeyId) ?? null);
+  const unlockedKeyCount = $derived(sshAgentStatus?.unlockedKeyIds.length ?? 0);
+  const selectedSshKeyUnlocked = $derived(
+    Boolean(selectedSshKey?.unlocked) ||
+      (Boolean(sshKeyId) && Boolean(sshAgentStatus?.unlockedKeyIds.includes(sshKeyId))),
+  );
+  const sshAgentTtlPresets = [5, 15, 60, 0] as const;
 
   const EXTERNAL_SSH_HELPER_CMD =
     "ssh -N -L 127.0.0.1:48732:127.0.0.1:48731 <user>@<host>";
@@ -106,12 +115,86 @@
 
   async function refreshSshLists() {
     if (!connection.listSshProfiles || !connection.listSshKeys) return;
-    const [profilesRes, keysRes] = await Promise.all([
+    const [profilesRes, keysRes, agentRes] = await Promise.all([
       connection.listSshProfiles(),
       connection.listSshKeys(),
+      connection.getSshAgentStatus ? connection.getSshAgentStatus() : Promise.resolve(null),
     ]);
     if (profilesRes.ok) sshProfiles = profilesRes.value;
     if (keysRes.ok) sshKeys = keysRes.value;
+    if (agentRes?.ok) sshAgentStatus = agentRes.value;
+  }
+
+  async function unlockSelectedSshKey() {
+    if (!connection.unlockSshKey || !selectedSshKey) return;
+    if (selectedSshKey.encrypted && !sshPassphrase) {
+      sshPassphraseNeeded = true;
+      feedback = `Enter passphrase to unlock SSH key "${selectedSshKey.name}".`;
+      return;
+    }
+    busy = true;
+    feedback = null;
+    const res = await connection.unlockSshKey({
+      keyId: selectedSshKey.id,
+      passphrase: sshPassphrase || undefined,
+    });
+    busy = false;
+    if (!res.ok) {
+      sshPassphraseNeeded = true;
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    sshAgentStatus = res.value;
+    sshPassphrase = "";
+    sshPassphraseNeeded = false;
+    await refreshSshLists();
+    feedback = `Unlocked SSH key "${selectedSshKey.name}" in RAM.`;
+  }
+
+  async function lockSelectedSshKey() {
+    if (!connection.lockSshKey || !selectedSshKey) return;
+    busy = true;
+    feedback = null;
+    const res = await connection.lockSshKey(selectedSshKey.id);
+    busy = false;
+    if (!res.ok) {
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    sshAgentStatus = res.value;
+    sshPassphrase = "";
+    await refreshSshLists();
+    feedback = `Locked SSH key "${selectedSshKey.name}".`;
+  }
+
+  async function lockAllUnlockedSshKeys() {
+    if (!connection.lockAllSshKeys) return;
+    busy = true;
+    feedback = null;
+    const res = await connection.lockAllSshKeys();
+    busy = false;
+    if (!res.ok) {
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    sshAgentStatus = res.value;
+    sshPassphrase = "";
+    await refreshSshLists();
+    feedback = "Locked all SSH keys in RAM.";
+  }
+
+  async function updateSshAgentConfig(config: { ttlMinutes?: number; lockOnScreenOff?: boolean }) {
+    if (!connection.setSshAgentConfig) return;
+    busy = true;
+    feedback = null;
+    const res = await connection.setSshAgentConfig(config);
+    busy = false;
+    if (!res.ok) {
+      feedback = extractErrorText(res.error);
+      return;
+    }
+    sshAgentStatus = res.value;
+    await refreshSshLists();
   }
 
   function loadProfileIntoForm(profile: SshHostProfile) {
@@ -417,6 +500,9 @@
       return;
     }
 
+    if (sshAgentSupported) {
+      await refreshSshLists();
+    }
     if (out.hostKeyChallenge) {
       sshChallenge = out.hostKeyChallenge;
       return;
@@ -729,15 +815,25 @@
               />
 
               <div class="field-row">
-                <select bind:value={sshKeyId} aria-label="SSH private key" class="key-select">
+                <select
+                  bind:value={sshKeyId}
+                  aria-label="SSH private key"
+                  class="key-select"
+                  onchange={() => {
+                    sshPassphrase = "";
+                    sshPassphraseNeeded = false;
+                  }}
+                >
                   <option value="">
                     {isDesktop
                       ? "System SSH Agent / ~/.ssh defaults (or password)"
-                      : "No private key (password auth)"}
+                      : unlockedKeyCount > 0
+                        ? `Unlocked SSH Agent keys (${unlockedKeyCount} unlocked) / password`
+                        : "No private key (password auth)"}
                   </option>
                   {#each sshKeys as key (key.id)}
                     <option value={key.id}>
-                      {key.name} ({key.keyType}){key.encrypted ? " 🔒" : ""}
+                      {key.name} ({key.keyType}){key.encrypted ? (key.unlocked ? " 🔓" : " 🔒") : ""}
                     </option>
                   {/each}
                 </select>
@@ -765,13 +861,95 @@
                 {/if}
               </div>
 
-              {#if selectedSshKey?.encrypted || sshPassphraseNeeded}
+              {#if (selectedSshKey?.encrypted && !selectedSshKeyUnlocked) || sshPassphraseNeeded}
                 <input
                   type="password"
                   bind:value={sshPassphrase}
                   placeholder="Key passphrase (never saved)"
                   aria-label="SSH key passphrase"
                 />
+              {/if}
+
+              {#if sshAgentSupported}
+                <div class="agent-panel" role="group" aria-label="SSH Key Agent">
+                  <div class="agent-head">
+                    <span class="agent-title">SSH Key Agent</span>
+                    <span class="badge" class:ok={unlockedKeyCount > 0}>
+                      {unlockedKeyCount === 0
+                        ? "No keys unlocked"
+                        : `${unlockedKeyCount} ${unlockedKeyCount === 1 ? "key" : "keys"} unlocked in RAM`}
+                    </span>
+                  </div>
+                  <div class="agent-controls">
+                    {#if selectedSshKey && selectedSshKeyUnlocked && connection.lockSshKey}
+                      <button
+                        type="button"
+                        class="btn mini"
+                        disabled={busy}
+                        onclick={() => void lockSelectedSshKey()}
+                      >
+                        Lock
+                      </button>
+                    {:else if selectedSshKey && !selectedSshKeyUnlocked && connection.unlockSshKey}
+                      <button
+                        type="button"
+                        class="btn mini primary"
+                        disabled={busy}
+                        onclick={() => void unlockSelectedSshKey()}
+                      >
+                        Unlock
+                      </button>
+                    {/if}
+                    {#if unlockedKeyCount > 0 && connection.lockAllSshKeys}
+                      <button
+                        type="button"
+                        class="btn mini"
+                        disabled={busy}
+                        onclick={() => void lockAllUnlockedSshKeys()}
+                      >
+                        Lock All Keys
+                      </button>
+                    {/if}
+                    <label class="agent-ttl-label">
+                      <span>Auto-lock</span>
+                      <select
+                        class="agent-ttl-select"
+                        aria-label="SSH key agent auto-lock timeout"
+                        value={String(sshAgentStatus?.ttlMinutes ?? 15)}
+                        disabled={busy || !connection.setSshAgentConfig}
+                        onchange={(e) => {
+                          const parsed = Number(e.currentTarget.value);
+                          if (Number.isInteger(parsed)) {
+                            void updateSshAgentConfig({ ttlMinutes: parsed });
+                          }
+                        }}
+                      >
+                        <option value="5">5 min</option>
+                        <option value="15">15 min</option>
+                        <option value="60">1 hour</option>
+                        <option value="0">Until app closes</option>
+                        {#if sshAgentStatus && !sshAgentTtlPresets.includes(sshAgentStatus.ttlMinutes as (typeof sshAgentTtlPresets)[number])}
+                          <option value={String(sshAgentStatus.ttlMinutes)}>
+                            {sshAgentStatus.ttlMinutes} min
+                          </option>
+                        {/if}
+                      </select>
+                    </label>
+                  </div>
+                  <label class="inline-check">
+                    <input
+                      type="checkbox"
+                      checked={sshAgentStatus?.lockOnScreenOff ?? false}
+                      disabled={busy || !connection.setSshAgentConfig}
+                      onchange={(e) =>
+                        void updateSshAgentConfig({ lockOnScreenOff: e.currentTarget.checked })}
+                    />
+                    <span>Lock keys when screen turns off</span>
+                  </label>
+                  <div class="agent-note">
+                    Passphrases are never saved to disk — unlocked keys live in RAM only.
+                  </div>
+                </div>
               {/if}
 
               {#if !sshKeyId || sshShowAdvanced}
@@ -1590,5 +1768,50 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .agent-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--ink-border);
+    background: var(--ink-surface);
+  }
+  .agent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .agent-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-fg);
+  }
+  .agent-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .agent-ttl-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-muted-fg);
+    margin-left: auto;
+  }
+  .remote-fields .agent-ttl-select {
+    width: auto;
+    min-height: 30px;
+    padding: 3px 8px;
+    font-size: 12px;
+  }
+  .agent-note {
+    font-size: 11px;
+    color: var(--ink-muted-fg);
+    line-height: 1.35;
   }
 </style>
